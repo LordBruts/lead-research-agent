@@ -42,6 +42,7 @@ where = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["tests"]
 addopts = "-q"
 
 [tool.ruff]
@@ -50,3 +51,12 @@ target-version = "py313"
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B", "UP", "SIM"]
+
+[tool.ruff.lint.flake8-bugbear]
+# Typer declares CLI options as parameter defaults; that is its documented API.
+extend-immutable-calls = ["typer.Option", "typer.Argument"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["lead_agent"]
+# tests/fakesite.py is a local helper module (tests/ is on pytest's pythonpath)
+known-local-folder = ["fakesite"]

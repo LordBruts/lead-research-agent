@@ -83,12 +83,74 @@ class CheckConfig(_Strict):
     searxng_probe_query: str
 
 
+class RunConfig(_Strict):
+    max_candidates: int = Field(ge=1, le=1000)
+
+
+class SearchConfig(_Strict):
+    pages_per_query: int = Field(ge=1, le=5)
+    delay_between_requests_s: float = Field(ge=0, le=30)
+    language: str
+
+
+class FollowLinksConfig(_Strict):
+    contact: list[str]
+    about: list[str]
+    services: list[str]
+
+
+class CrawlConfig(_Strict):
+    max_pages_per_site: int = Field(ge=1, le=10)
+    # Floor of 0.5 s between requests to the same site: politeness is not optional.
+    download_delay_s: float = Field(ge=0.5, le=30)
+    download_timeout_s: float = Field(gt=0, le=120)
+    concurrent_sites: int = Field(ge=1, le=32)
+    max_page_bytes: int = Field(ge=100_000)
+    max_text_chars_per_page: int = Field(ge=1000)
+    http_cache_hours: float = Field(ge=0)
+    use_playwright: bool
+    playwright_min_text_chars: int = Field(ge=0)
+    follow_links: FollowLinksConfig
+
+
+class ExtractConfig(_Strict):
+    min_text_chars: int = Field(ge=0)
+    text_excerpt_chars: int = Field(ge=500, le=50_000)
+
+
+class NicheConfig(_Strict):
+    name: str
+    services: dict[str, list[str]]
+
+
+class BlocklistConfig(_Strict):
+    directories: list[str]
+    social_and_jobs: list[str]
+    media_and_platforms: list[str]
+    suffixes: list[str]
+
+    def category(self, domain: str) -> str | None:
+        """Why this registrable domain is never a lead, or None if it may be one."""
+        for name in ("directories", "social_and_jobs", "media_and_platforms"):
+            if domain in getattr(self, name):
+                return name
+        if any(domain.endswith(s) or domain == s.lstrip(".") for s in self.suffixes):
+            return "public_sector_or_education"
+        return None
+
+
 class AppConfig(_Strict):
     agent: AgentConfig
     models: ModelsConfig
     openrouter: OpenRouterConfig
     database: DatabaseConfig
     check: CheckConfig
+    run: RunConfig
+    search: SearchConfig
+    crawl: CrawlConfig
+    extract: ExtractConfig
+    niche: NicheConfig
+    blocklist: BlocklistConfig
 
 
 class Settings(BaseModel):

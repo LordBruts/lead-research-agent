@@ -277,3 +277,19 @@ def test_scrub_hides_fragments_but_keeps_host(tmp_path, monkeypatch):
     cleaned = scrub(text, s)
     assert "SECRET" not in cleaned
     assert "db.example.test" in cleaned  # host is not a secret, stays readable
+
+
+@pytest.mark.parametrize("command", [["db", "init"], ["runs"], ["show", "1"]])
+def test_cli_db_errors_are_scrubbed(monkeypatch, tmp_path, command):
+    """A malformed LEAD_DB_URL: libpq echoes a fragment of it; the CLI must hide it."""
+    from typer.testing import CliRunner
+
+    from lead_agent import cli
+
+    shutil.copy(ROOT / "config.toml", tmp_path / "config.toml")
+    url = "postgresql://u:FakeSecret99@127.0.0.1:1/db?sslmode=FakeSecret99x"
+    monkeypatch.setenv("LEAD_DB_URL", url)
+    monkeypatch.setattr(cli, "load_settings", lambda: load_settings(tmp_path))
+    result = CliRunner().invoke(cli.app, command)
+    assert result.exit_code == 1
+    assert "FakeSecret" not in result.output and "***" in result.output

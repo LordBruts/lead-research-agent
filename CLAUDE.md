@@ -112,6 +112,25 @@ python3.13 -m venv .venv && .venv/bin/pip install -e ".[dev]"
 
 Record what broke and what fixed it, newest first, with the date.
 
+- **2026-12-18: `python -m` loads the worker module twice.** Run as `__main__`, while Scrapy
+  imports the middleware by dotted name, crawl_worker.py existed as two copies; the browser
+  filter read robots rules from the empty copy and refused every page. The `__main__` block
+  now calls the package copy's `main()`, and Scrapy settings name hooks by dotted path.
+- **2026-12-18: Scrapy downloader middleware runs before a request waits in its site's
+  queue**, so it can't cancel requests already queued for a site that just blocked us.
+  Sub-pages are therefore requested one after another (each from the previous response),
+  and a block ends the chain. Delay jitter is `DOWNLOAD_DELAY_JITTER` (Scrapy 2.20;
+  `RANDOMIZE_DOWNLOAD_DELAY` is deprecated); it is 0 so the configured delay is a floor.
+
+- **2026-12-18: Scrapy's HTTP cache hid the browser.** The cache keys a request by method, URL
+  and body, not by `meta["playwright"]`, so the browser re-fetch of a thin JavaScript page was
+  answered from the cached plain-HTTP copy: the browser never ran, yet the page was labelled
+  `playwright`. Fix: browser requests carry `dont_cache=True`, wait for `load` plus 1.5 s.
+  Regression test: `test_browser_refetch_is_not_served_from_http_cache`.
+- **2026-12-18: Search results are full of non-firms.** Dictionaries, directories, job boards
+  and course sites rank for service queries. Add them to `[blocklist]` in config.toml rather
+  than special-casing in code; blocklisted sites are still recorded as skipped.
+
 - **2026-12-18: Twenty phones home in more ways than "telemetry".** Reading only the telemetry
   setting missed `ALLOW_REQUESTS_TO_TWENTY_ICONS` (browser-side logo lookups per company domain,
   default on). Lesson: check a tool's effective client config (`/client-config`) and search its

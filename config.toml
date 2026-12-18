@@ -34,3 +34,95 @@ user = "lead_agent"
 [check]
 # One real search `lead-agent check` runs to prove SearXNG answers with JSON results.
 searxng_probe_query = "managed IT support company Manchester"
+
+[run]
+# Companies read per run unless `lead-agent run --limit` says otherwise.
+max_candidates = 10
+
+[search]
+# SearXNG results pages fetched per query (each page holds roughly 10-20 results).
+pages_per_query = 2
+# Pause between SearXNG requests, to stay gentle on the upstream search engines.
+delay_between_requests_s = 1.0
+language = "en"
+
+[crawl]
+# Politeness. One request at a time per site, with a delay that AutoThrottle can only
+# raise. robots.txt is always obeyed (a 5xx robots.txt counts as "disallow all").
+max_pages_per_site = 4            # home + up to 3 of: contact, about, services
+download_delay_s = 1.5
+download_timeout_s = 20
+concurrent_sites = 8
+max_page_bytes = 5_000_000
+max_text_chars_per_page = 20_000
+# Local cache of fetched pages in .tmp/httpcache, so re-running during development
+# doesn't hit the same sites again. 0 turns it off.
+http_cache_hours = 24
+# Re-fetch a homepage with a real browser only when plain HTTP returns almost no text
+# (a JavaScript-only site). Images, fonts and media are not downloaded.
+use_playwright = true
+playwright_min_text_chars = 200
+
+[crawl.follow_links]
+# Which internal links are worth reading, by role. Matched against link URL and text.
+contact = ["contact", "get-in-touch", "get in touch"]
+about = ["about", "who-we-are", "who we are", "our-story", "our story", "our-team", "meet-the-team"]
+services = ["services", "what-we-do", "what we do", "solutions", "it-support", "managed-it"]
+
+[extract]
+# A site with less readable text than this across its pages is skipped as no_content.
+min_text_chars = 150
+# How much clean text (home, about, services, in that order) the scorer may read.
+text_excerpt_chars = 6_000
+
+[niche]
+name = "B2B service firms: IT support and marketing agencies (US/UK)"
+
+[niche.services]
+# Service label = phrases that count as evidence for it (matched case-insensitively,
+# as whole words). Only used to describe a firm; fit is judged by the scorer.
+"managed IT" = ["managed it", "managed services", "msp", "managed service provider"]
+"IT support" = ["it support", "helpdesk", "help desk", "service desk", "it helpdesk"]
+"cyber security" = ["cyber security", "cybersecurity", "penetration testing", "cyber essentials", "soc 2"]
+"cloud" = ["cloud services", "microsoft 365", "office 365", "azure", "aws", "google workspace"]
+"networking" = ["networking", "network support", "wifi", "wi-fi", "structured cabling"]
+"backup & recovery" = ["backup", "disaster recovery", "business continuity"]
+"telecoms" = ["voip", "telephony", "phone systems", "telecoms", "unified communications"]
+"web design" = ["web design", "website design", "web development"]
+"SEO" = ["seo", "search engine optimisation", "search engine optimization"]
+"PPC" = ["ppc", "pay per click", "google ads", "paid search", "paid social"]
+"social media" = ["social media marketing", "social media management"]
+"branding" = ["branding", "brand identity", "brand strategy"]
+"content marketing" = ["content marketing", "copywriting", "content strategy"]
+"email marketing" = ["email marketing"]
+
+[blocklist]
+# Search hits from these registrable domains are never companies to read: they are
+# directories, social networks, job boards or media. Logged as skipped: blocklisted.
+directories = [
+  "clutch.co", "goodfirms.co", "designrush.com", "sortlist.com", "sortlist.co.uk",
+  "themanifest.com", "upcity.com", "techbehemoths.com", "expertise.com",
+  "threebestrated.co.uk", "threebestrated.com", "yell.com", "yelp.com", "yelp.co.uk",
+  "bark.com", "checkatrade.com", "trustpilot.com", "freeindex.co.uk", "cylex-uk.co.uk",
+  "hotfrog.co.uk", "scoot.co.uk", "thomsonlocal.com", "192.com", "bbb.org", "manta.com",
+  "yellowpages.com", "g2.com", "capterra.com", "capterra.co.uk", "crunchbase.com",
+  "zoominfo.com", "dnb.com", "endole.co.uk", "opencorporates.com", "agencyspotter.com",
+  "agencyvista.com", "semrush.com", "trustradius.com", "itfirms.co", "topdevelopers.co",
+]
+social_and_jobs = [
+  "linkedin.com", "facebook.com", "instagram.com", "twitter.com", "x.com", "youtube.com",
+  "tiktok.com", "pinterest.com", "reddit.com", "quora.com", "medium.com",
+  "glassdoor.com", "glassdoor.co.uk", "indeed.com", "indeed.co.uk", "reed.co.uk",
+  "totaljobs.com", "cv-library.co.uk",
+]
+media_and_platforms = [
+  "wikipedia.org", "google.com", "bing.com", "microsoft.com", "apple.com", "amazon.com",
+  "amazon.co.uk", "bbc.co.uk", "theguardian.com", "forbes.com", "techradar.com",
+  "manchestereveningnews.co.uk", "prolificnorth.co.uk", "hubspot.com",
+  # dictionaries and explainers: they answer "what is IT support", they aren't firms
+  "cambridge.org", "merriam-webster.com", "dictionary.com", "collinsdictionary.com",
+  "oxfordlearnersdictionaries.com", "thefreedictionary.com", "britannica.com", "investopedia.com", "techtarget.com",
+  "coursera.org",
+]
+# Any domain ending with one of these is public sector or education, never a lead.
+suffixes = [".gov.uk", ".gov", ".nhs.uk", ".ac.uk", ".edu", ".police.uk", ".sch.uk"]
