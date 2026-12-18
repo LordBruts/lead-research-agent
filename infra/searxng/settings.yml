@@ -1,0 +1,53 @@
+# SearXNG settings for a private, local instance used only by the lead-research agent.
+# Starts from SearXNG's own defaults and overrides the few things we need.
+# Docs: https://docs.searxng.org/admin/settings/index.html
+
+use_default_settings:
+  # Load only general web engines. Every enabled engine is queried on every search,
+  # so this keeps our footprint on upstream search sites small, and it skips engines
+  # we don't need (Wikipedia/Wikidata/OSM, which also demand a contact_url).
+  engines:
+    keep_only:
+      - duckduckgo
+      - brave
+      - bing
+      - google
+
+general:
+  instance_name: "lead-agent search"
+  # Local /stats counters only (nothing leaves the machine); not needed here.
+  enable_metrics: false
+
+search:
+  safe_search: 0
+  # Default autocomplete calls DuckDuckGo on every keystroke in the web UI. Off.
+  autocomplete: ""
+  # JSON must be listed, or `format=json` requests get 403 Forbidden.
+  formats:
+    - html
+    - json
+
+server:
+  # Secret comes from SEARXNG_SECRET in .env (docker-compose.yml passes it in).
+  secret_key: "set-by-SEARXNG_SECRET"
+  # Bot limiter is for public instances; it would also need Valkey. Off for local use.
+  limiter: false
+  public_instance: false
+  image_proxy: false
+
+outgoing:
+  request_timeout: 5.0
+
+# General web engines. SearXNG ships most of them disabled; enable a few and let
+# `lead-agent check` show which ones actually answer from this machine.
+engines:
+  - name: duckduckgo
+    disabled: false
+  - name: brave
+    disabled: false
+  - name: bing
+    disabled: false
+  - name: google
+    disabled: false
+# (mojeek and startpage are "inactive" upstream: both answer with proof-of-work
+# CAPTCHAs. We never try to solve those, so they stay off.)

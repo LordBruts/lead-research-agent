@@ -1,0 +1,36 @@
+# lead-research-agent configuration.
+# Everything tunable lives here. Secrets and local ports live in .env (see .env.example).
+# Unknown keys are rejected on load, so a typo fails loudly instead of being ignored.
+
+[agent]
+# Sent on every request to every website. Honest and contactable, as CLAUDE.md requires.
+user_agent = "LeadResearchAgent/0.1 (+https://github.com/LordBruts)"
+# Seconds to wait for our own services (SearXNG, Twenty, OpenRouter) before giving up.
+http_timeout_s = 20
+
+[models]
+# Pinned, dated OpenRouter ids. Floating aliases ("~..." or "...-latest") are rejected,
+# so a run can't change behaviour underneath itself. Both are open-weight; both
+# support strict json_schema output (checked against the live model list 2026-12-18).
+default = "deepseek/deepseek-v4.1-flash-1214"
+quality = "moonshotai/kimi-k3.1-pro"
+# Which one the scorer uses: "default" or "quality". Chosen by the eval in task 3.
+use = "default"
+
+[openrouter]
+base_url = "https://openrouter.ai/api/v1"
+# Only route to providers that support every parameter we send (strict json_schema).
+require_parameters = true
+# Only route to providers that don't store or train on our prompts.
+data_collection = "deny"
+
+[database]
+# The agent's own Postgres (docker-compose service lead-db). Port and password come
+# from LEAD_DB_PORT and LEAD_DB_PASSWORD in .env; LEAD_DB_URL overrides all of it (CI).
+host = "127.0.0.1"
+name = "lead_agent"
+user = "lead_agent"
+
+[check]
+# One real search `lead-agent check` runs to prove SearXNG answers with JSON results.
+searxng_probe_query = "managed IT support company Manchester"

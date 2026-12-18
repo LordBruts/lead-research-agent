@@ -1,0 +1,52 @@
+[build-system]
+requires = ["setuptools>=80"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lead-research-agent"
+version = "0.1.0"
+description = "Finds B2B companies from a short brief, reads their websites politely, scores fit with an LLM and upserts them into a self-hosted Twenty CRM."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.13"
+authors = [{ name = "LordBruts" }]
+# Direct dependencies are pinned exactly: this is an application, and a scheduled run
+# should not change behaviour because a library moved underneath it.
+# Licences (checked 2026-12-18): Scrapy BSD-3, scrapy-playwright BSD-3, Playwright
+# Apache-2.0, extruct BSD-3, trafilatura Apache-2.0, pydantic MIT, httpx BSD-3,
+# Typer MIT, psycopg LGPL-3.0, tldextract BSD-3, python-dotenv BSD-3.
+dependencies = [
+    "scrapy==2.20.0",
+    "scrapy-playwright==0.0.48",
+    "playwright==1.66.0",
+    "extruct==0.18.0",
+    "trafilatura==2.4.0",
+    "pydantic==2.14.4",
+    "httpx==0.29.0",
+    "typer==0.29.4",
+    "psycopg[binary]==3.3.10",
+    "tldextract==5.4.0",
+    "python-dotenv==1.2.4",
+]
+
+[project.optional-dependencies]
+# pytest MIT, ruff MIT
+dev = ["pytest==9.2.0", "ruff==0.17.8"]
+
+[project.scripts]
+lead-agent = "lead_agent.cli:app"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py313"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM"]

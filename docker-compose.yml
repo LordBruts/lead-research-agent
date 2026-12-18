@@ -1,0 +1,147 @@
+# One stack for the lead-research agent:
+#   searxng                         - self-hosted metasearch (finds company websites)
+#   twenty-server / twenty-worker   - Twenty CRM (where scored companies land)
+#   twenty-db / twenty-redis        - Twenty's own Postgres 16 and Redis (internal only)
+#   lead-db                         - the agent's own Postgres 18 (runs, sites, scores)
+#
+# Every published port binds to 127.0.0.1, so nothing is reachable from the network.
+# Values come from .env: run `python3 scripts/bootstrap_env.py` first.
+# The Twenty services follow Twenty's official packages/twenty-docker/docker-compose.yml
+# (v2.73.0), with pinned tags, renamed services and telemetry switched off.
+
+name: lead-agent
+
+x-twenty-env: &twenty-env
+  PG_DATABASE_URL: postgres://twenty:${TWENTY_DB_PASSWORD:?run python3 scripts/bootstrap_env.py}@twenty-db:5432/twenty
+  SERVER_URL: http://localhost:${TWENTY_PORT:-3030}
+  REDIS_URL: redis://twenty-redis:6379
+  STORAGE_TYPE: local
+  ENCRYPTION_KEY: ${TWENTY_ENCRYPTION_KEY:?run python3 scripts/bootstrap_env.py}
+  # --- Privacy -------------------------------------------------------------
+  # Twenty posts sign-up events to https://twenty-telemetry.com unless this is false
+  # (the default is true).
+  TELEMETRY_ENABLED: "false"
+  # Usage analytics to ClickHouse; already false by default, set explicitly.
+  ANALYTICS_ENABLED: "false"
+  # Not telemetry: a cron job that pulls a marketplace catalog from npm. Not needed.
+  MARKETPLACE_CATALOG_SYNC_CRON_ENABLED: "false"
+  # Default true: the CRM web page loads https://twenty-icons.com/<domain> for every
+  # company it shows, which would hand the whole lead list to a third party. These
+  # requests come from the browser, so extra_hosts below cannot stop them; only this can.
+  ALLOW_REQUESTS_TO_TWENTY_ICONS: "false"
+
+x-twenty-extra-hosts: &twenty-extra-hosts
+  # Belt and braces: even if the setting above were ever flipped, telemetry has
+  # nowhere to go.
+  - "twenty-telemetry.com:127.0.0.1"
+
+services:
+  searxng:
+    image: docker.io/searxng/searxng:2026.12.18-f1f69fe65
+    ports:
+      - "127.0.0.1:${SEARXNG_PORT:-8088}:8080"
+    volumes:
+      # Mount only the settings file, read-only, so the container never rewrites it.
+      - ./infra/searxng/settings.yml:/etc/searxng/settings.yml:ro
+      - searxng-cache:/var/cache/searxng
+    environment:
+      SEARXNG_SECRET: ${SEARXNG_SECRET:?run python3 scripts/bootstrap_env.py}
+      SEARXNG_BASE_URL: http://localhost:${SEARXNG_PORT:-8088}/
+      # Don't chown the bind-mounted config on the host.
+      FORCE_OWNERSHIP: "false"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O-", "http://127.0.0.1:8080/healthz"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  twenty-server:
+    image: twentycrm/twenty:v2.73.0
+    stop_grace_period: 120s
+    ports:
+      - "127.0.0.1:${TWENTY_PORT:-3030}:3000"
+    volumes:
+      - twenty-local-data:/app/packages/twenty-server/.local-storage
+    environment:
+      <<: *twenty-env
+      NODE_PORT: 3000
+    extra_hosts: *twenty-extra-hosts
+    depends_on:
+      twenty-db:
+        condition: service_healthy
+      twenty-redis:
+        condition: service_healthy
+    healthcheck:
+      test: curl --fail http://localhost:3000/healthz
+      interval: 5s
+      timeout: 5s
+      retries: 60
+    restart: unless-stopped
+
+  twenty-worker:
+    image: twentycrm/twenty:v2.73.0
+    command: ["yarn", "worker:prod"]
+    volumes:
+      - twenty-local-data:/app/packages/twenty-server/.local-storage
+    environment:
+      <<: *twenty-env
+      DISABLE_DB_MIGRATIONS: "true"            # the server runs them
+      DISABLE_CRON_JOBS_REGISTRATION: "true"   # the server registers them
+    extra_hosts: *twenty-extra-hosts
+    depends_on:
+      twenty-db:
+        condition: service_healthy
+      twenty-server:
+        condition: service_healthy
+    restart: unless-stopped
+
+  twenty-db:
+    image: postgres:16.16
+    volumes:
+      - twenty-db-data:/var/lib/postgresql/data
+    environment:
+      POSTGRES_DB: twenty
+      POSTGRES_USER: twenty
+      POSTGRES_PASSWORD: ${TWENTY_DB_PASSWORD:?run python3 scripts/bootstrap_env.py}
+    healthcheck:
+      test: pg_isready -U twenty -h localhost -d twenty
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  twenty-redis:
+    image: redis:8.12.2
+    command: ["--maxmemory-policy", "noeviction"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  lead-db:
+    image: postgres:18.7-alpine
+    ports:
+      - "127.0.0.1:${LEAD_DB_PORT:-5434}:5432"
+    volumes:
+      # Postgres 18+ images keep data under /var/lib/postgresql/<major>/docker,
+      # so the volume mounts the parent folder.
+      - lead-db-data:/var/lib/postgresql
+    environment:
+      POSTGRES_DB: lead_agent
+      POSTGRES_USER: lead_agent
+      POSTGRES_PASSWORD: ${LEAD_DB_PASSWORD:?run python3 scripts/bootstrap_env.py}
+    healthcheck:
+      test: pg_isready -U lead_agent -h localhost -d lead_agent
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+volumes:
+  searxng-cache:
+  twenty-local-data:
+  twenty-db-data:
+  lead-db-data:
