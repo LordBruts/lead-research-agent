@@ -41,9 +41,10 @@ in the "Learnings" section below).
   the rest and never prints values or overwrites an existing one.
 - **No real lead data in the repo.** Fixtures, tests, screenshots and the eval set use
   made-up firms only. Real scraped data stays in the local Postgres.
-- **Spending:** ask the user before total OpenRouter spend passes **$1**. Each run will be
-  capped by a `max_spend_usd_per_run` setting in [config.toml](config.toml) (added with the
-  scorer in task 3).
+- **Spending:** ask the user before total OpenRouter spend passes **$1**. Each run
+  is capped by `scoring.max_spend_usd_per_run` in [config.toml](config.toml), and nothing is
+  spent once the key's lifetime total reaches `scoring.total_spend_alert_usd` (or can't be
+  read). Only the user raises that line.
 - **Git:** no `Co-Authored-By:` trailers, "Generated with…" footers or any tool credit in
   commits or PRs. Ask before creating the GitHub repo and before the first push.
 - **Licences:** this repo is MIT. Keep to the approved stack (see [pyproject.toml](pyproject.toml));
@@ -91,6 +92,9 @@ python3 scripts/bootstrap_env.py      # create .env and fill generated secrets (
 docker compose up -d                  # start SearXNG, Twenty and the project Postgres
 python3.13 -m venv .venv && .venv/bin/pip install -e ".[dev]"
 .venv/bin/lead-agent check            # check every service before a run
+.venv/bin/lead-agent run "BRIEF"      # full run; the LLM plans the queries unless -q is given
+.venv/bin/lead-agent score RUN_ID     # finish scoring a run's pending_score companies
+.venv/bin/lead-agent eval --labels    # show the eval labels (free); without --labels it spends
 .venv/bin/pytest                      # tests (no network, made-up firms only)
 ```
 
@@ -111,6 +115,43 @@ python3.13 -m venv .venv && .venv/bin/pip install -e ".[dev]"
 ## Learnings
 
 Record what broke and what fixed it, newest first, with the date.
+
+- **2026-12-19: the task 3 review (Opus, medium) found 10 faults; lessons kept here.**
+  - *Give every error a scope.* An error about one company (bad reply, flagged content) must
+    not stop the stage; an error about the whole service (no credit, bad key, spend cap,
+    long Retry-After) must. Exceptions in `llm.py` carry `stage_wide`, and the stage also stops
+    after `MAX_FAILURES_IN_A_ROW` company errors so a dead provider doesn't eat the list.
+  - *Reserve, then settle.* Parallel workers each checked the cap before any of them paid, so
+    together they could pass it. `Budget.reserve()` books the worst case under a lock and
+    `settle()` swaps in the real `usage.cost`; a timeout or a 200 without a cost is charged the
+    estimate (`llm_calls.cost_estimated`), because the provider may have billed it.
+  - *One spender at a time.* Two processes each kept their own tally. Spending now holds a
+    Postgres advisory lock, and lifetime spend is the larger of the key's usage and what the
+    database recorded. So `eval --model both` runs the models one after another.
+  - *Escape, don't strip.* Removing `<`/`>` pairs let nested tags rebuild the prompt fence;
+    translating them to `‹`/`›` cannot be undone by the input.
+  - *OpenRouter 402/403 have two meanings each*: check `error.metadata.limit_source`. A 402
+    from `openrouter_in_flight_budget` is temporary (honour Retry-After); any other 402 means no
+    credit. A 403 with a limit_source is a spending limit; without one it is moderation,
+    guardrail or permissions.
+  - *Store what you can show.* NULs and lone surrogates crash Postgres text columns, and
+    provider error text can echo secrets: every stored record goes through `storable()` and
+    `checks.scrub()`.
+  - *A resume must not rewrite history*: `score RUN_ID` keeps a failed run failed, and
+    failed companies are retried last.
+- **2026-12-19: a site's structured data can name a person as the company.** One firm's JSON-LD
+  `name` was an individual's name. A published name that matches neither the domain nor the
+  title now gives way to a title part that matches the domain (`extract._unbacked`).
+- **2026-12-19: model choice, from the 20-firm eval** ([evals/firms.toml](evals/firms.toml)).
+  DeepSeek and Kimi tied: 20/20 valid first try, 19/20 in the right band, 0 serious misses.
+  DeepSeek cost $0.09 per 1,000 firms against $4.26, so it stays the default. Both missed the
+  same debatable firm (tacolote: B2B social media for restaurants). Re-run after the review's
+  prompt rewording: same tie (20/20, 19/20, 0), DeepSeek $0.11 vs Kimi $3.74 per 1,000, the
+  same firm missed by both. Re-run the eval after changing the prompt or a model id. Real pages are longer: run 5 cost $0.0023 for 10 firms including query planning.
+- **2026-12-19: most firms don't state a staff count**, so good matches often score 65-72
+  ("partial"), not 80+. That is the prompt working as intended (no guessing), not a fault.
+- **2026-12-18: both models reason before answering**, and reasoning tokens count against
+  `max_tokens` (110 of 130 in a test reply). A tight allowance cuts the JSON off.
 
 - **2026-12-18: `python -m` loads the worker module twice.** Run as `__main__`, while Scrapy
   imports the middleware by dotted name, crawl_worker.py existed as two copies; the browser

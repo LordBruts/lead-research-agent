@@ -58,5 +58,5 @@ extend-immutable-calls = ["typer.Option", "typer.Argument"]
 
 [tool.ruff.lint.isort]
 known-first-party = ["lead_agent"]
-# tests/fakesite.py is a local helper module (tests/ is on pytest's pythonpath)
-known-local-folder = ["fakesite"]
+# helper modules in tests/ (tests/ is on pytest's pythonpath)
+known-local-folder = ["fakesite", "test_pipeline"]

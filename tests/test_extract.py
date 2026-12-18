@@ -161,3 +161,22 @@ def test_malformed_contact_link_is_skipped_not_fatal(settings):
     pages = [pg("home", LOREM, contact_links=["http://[broken", "https://thistledown-it.co.uk/c"])]
     p = build_profile(settings, "thistledown-it.co.uk", "https://thistledown-it.co.uk/", pages)
     assert str(p.contact_url) == "https://thistledown-it.co.uk/c"
+
+
+@pytest.mark.parametrize(
+    ("published", "title", "expected", "source"),
+    [
+        # The owner's name in the firm's structured data: use the firm's name instead.
+        ("Odalys Marrowby", "IT Support Leeds | Thistledown", "Thistledown", "title"),
+        # Initials of the domain, or a name the title also uses, are backed up: keep them.
+        ("Tarn Hollow IT", "IT Support Leeds | THI", "Tarn Hollow IT", "json-ld"),
+        ("Copperfield", "Copperfield | IT by Thistledown", "Copperfield", "json-ld"),
+        # Nothing better on offer: the published name stands.
+        ("Copperfield", "IT Support in Leeds", "Copperfield", "json-ld"),
+    ],
+)
+def test_unbacked_jsonld_name_gives_way_to_the_title(settings, published, title, expected, source):
+    domain = "thi-leeds.co.uk" if "THI" in title else "thistledown.co.uk"
+    pages = [pg("home", LOREM, title=title, jsonld=[{"@type": "LocalBusiness", "name": published}])]
+    p = build_profile(settings, domain, f"https://{domain}/", pages)
+    assert (p.name, p.sources["name"]) == (expected, source)

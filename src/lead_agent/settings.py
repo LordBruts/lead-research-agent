@@ -73,6 +73,17 @@ class OpenRouterConfig(_Strict):
     data_collection: Literal["allow", "deny"]
 
 
+class ScoringConfig(_Strict):
+    max_spend_usd_per_run: float = Field(gt=0, le=50)
+    total_spend_alert_usd: float = Field(gt=0)
+    max_output_tokens: int = Field(ge=200, le=32_000)
+    temperature: float = Field(ge=0, le=2)
+    request_timeout_s: float = Field(gt=0, le=600)
+    max_attempts_per_call: int = Field(ge=1, le=10)
+    max_backoff_s: float = Field(ge=0, le=600)
+    invalid_output_retries: int = Field(ge=0, le=3)
+
+
 class DatabaseConfig(_Strict):
     host: str
     name: str
@@ -143,6 +154,7 @@ class AppConfig(_Strict):
     agent: AgentConfig
     models: ModelsConfig
     openrouter: OpenRouterConfig
+    scoring: ScoringConfig
     database: DatabaseConfig
     check: CheckConfig
     run: RunConfig

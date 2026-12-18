@@ -24,6 +24,27 @@ require_parameters = true
 # Only route to providers that don't store or train on our prompts.
 data_collection = "deny"
 
+[scoring]
+# Hard cap per run, from each reply's usage.cost. Companies not scored when it is
+# reached stay pending_score (resume with `lead-agent score RUN_ID`).
+max_spend_usd_per_run = 0.25
+# The user's rule: ask before total OpenRouter spend passes $1. Before scoring, the
+# agent reads the key's lifetime spend from OpenRouter and refuses to start a run that
+# could cross this line. Raise it only when the user says so.
+total_spend_alert_usd = 1.0
+# Output allowance per reply. Both models reason before answering, and reasoning
+# tokens count here (110 of 130 tokens in a test reply), so keep this generous.
+max_output_tokens = 4000
+temperature = 0
+request_timeout_s = 120
+# Network errors, 429 and 5xx: up to this many attempts per call, backing off
+# (honouring Retry-After) up to max_backoff_s between them. 402/401/400 never retry.
+max_attempts_per_call = 4
+max_backoff_s = 60
+# An invalid reply (bad JSON, out-of-range score...) gets this many fresh tries,
+# then the company is marked needs_review.
+invalid_output_retries = 1
+
 [database]
 # The agent's own Postgres (docker-compose service lead-db). Port and password come
 # from LEAD_DB_PORT and LEAD_DB_PASSWORD in .env; LEAD_DB_URL overrides all of it (CI).

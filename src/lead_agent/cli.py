@@ -2,7 +2,9 @@
 
 check      are all services ready (and private)?
 db init    create or upgrade the agent's database tables
-run        brief -> search -> read -> extract (scoring and CRM arrive in tasks 3-4)
+run        brief -> plan queries -> search -> read -> extract -> score (CRM: task 4)
+score N    resume scoring for run N's pending_score companies
+eval       compare models on the labelled eval set (made-up firms)
 runs       recent runs with their counts
 show N     every company in run N, with its state and profile
 """
@@ -72,14 +74,14 @@ def db_init() -> None:
 def run(
     brief: str = typer.Argument(..., help='e.g. "IT support companies in Manchester, UK"'),
     query: list[str] = typer.Option(
-        ..., "--query", "-q", help="Search query (repeat for more). AI query writing: task 3."
+        [], "--query", "-q", help="Search query (repeat for more). Default: the LLM writes them."
     ),
     limit: int = typer.Option(None, help="Companies to read (default: run.max_candidates)."),
     location: list[str] = typer.Option(
         [], "--location", "-l", help="Place names to look for on sites, e.g. Manchester."
     ),
 ) -> None:
-    """Search, read and extract companies for a brief. Exits 1 unless the run is ok."""
+    """Find, read, extract and score companies for a brief. Exits 1 unless the run is ok."""
     from .pipeline import run_pipeline  # imported here so `check` stays fast
 
     settings = load_settings()
@@ -94,19 +96,87 @@ def run(
         )
     except Exception as exc:  # noqa: BLE001 - e.g. database unreachable before the run starts
         raise _fail(settings, "run could not start or finish", exc) from None
+    _print_report(report)
+    raise typer.Exit(code=0 if report.status == "ok" else 1)
+
+
+def _print_report(report) -> None:
     s = report.summary
     typer.echo(
         f"\nrun {report.run_id}: {report.status.upper()}  found {s.get('found', 0)} / "
         f"read {s.get('read', 0)} / skipped {s.get('skipped', 0)} / "
         f"extracted {s.get('extracted', 0)} / scored {s.get('scored', 0)} / "
-        f"needs_review {s.get('needs_review', 0)}"
+        f"needs_review {s.get('needs_review', 0)} / pending_score {s.get('pending_score', 0)}"
+        f"  (LLM cost ${s.get('cost_usd') or 0:.4f})"
     )
     if report.skipped_by_reason:
         reasons = ", ".join(f"{k} {v}" for k, v in sorted(report.skipped_by_reason.items()))
         typer.echo(f"skipped because: {reasons}")
     if report.error:
         typer.echo(f"error: {report.error}")
+
+
+@app.command()
+def score(run_id: int) -> None:
+    """Resume scoring a run's pending_score companies. Exits 1 unless the run ends ok."""
+    from .pipeline import StageFailure, resume_scoring
+
+    settings = load_settings()
+    try:
+        report = resume_scoring(settings, run_id, echo=typer.echo)
+    except StageFailure as exc:
+        raise _fail(settings, "score", exc) from None
+    except Exception as exc:  # noqa: BLE001
+        raise _fail(settings, "score could not run", exc) from None
+    _print_report(report)
     raise typer.Exit(code=0 if report.status == "ok" else 1)
+
+
+@app.command("eval")
+def eval_(
+    model: str = typer.Option("both", help="default, quality or both (ids from config.toml)."),
+    labels: bool = typer.Option(False, "--labels", help="Only print the labels. Spends nothing."),
+) -> None:
+    """Score the 20 made-up eval firms and compare with their labels. Spends credit."""
+    from .evaluate import evaluate, load_eval_set
+    from .pipeline import StageFailure
+
+    settings = load_settings()
+    evalset = load_eval_set(settings.root)
+    if labels:
+        for f in evalset.firm:
+            typer.echo(f"{f.brief:<4} {f.label:<8} {f.name:<32} {f.why}")
+        return
+    ids = {"default": settings.config.models.default, "quality": settings.config.models.quality}
+    if model != "both" and model not in ids:
+        raise typer.BadParameter("use default, quality or both", param_hint="--model")
+    complete = True
+    for name in ids if model == "both" else [model]:
+        typer.echo(f"\n{name}: {ids[name]}")
+        try:
+            report = evaluate(settings, ids[name], evalset, echo=typer.echo)
+        except StageFailure as exc:
+            raise _fail(settings, "eval", exc) from None
+        except Exception as exc:  # noqa: BLE001
+            raise _fail(settings, "eval could not run", exc) from None
+        m = report.metrics()
+        typer.echo(
+            f"  valid {m['valid']}/{m['judged']} (first try {m['valid_first_try']}) | "
+            f"right band {m['band_correct']}/{m['judged']} | "
+            f"serious misses {m['serious_misses']} | cost ${m['cost_usd']:.4f}"
+        )
+        if m["judged"]:
+            typer.echo(
+                f"  ${m['cost_per_1000']:.2f} per 1,000 firms | "
+                f"median {m['median_latency_s']:.1f} s per firm | {report.report_file}"
+            )
+        if report.stopped:
+            complete = False
+            typer.echo(
+                f"  INCOMPLETE, {m['judged']} of {m['total']} judged: "
+                + scrub(report.stopped, settings)
+            )
+    raise typer.Exit(code=0 if complete else 1)
 
 
 @app.command()
@@ -115,7 +185,7 @@ def runs(n: int = typer.Option(10, help="How many recent runs.")) -> None:
     with _open_db(load_settings()) as conn:
         rows = conn.execute(
             "SELECT r.id, r.status, r.started_at, r.brief, s.found, s.read, s.skipped,"
-            " s.extracted FROM runs r JOIN run_summary s ON s.run_id = r.id"
+            " s.extracted, s.scored, s.cost_usd FROM runs r JOIN run_summary s ON s.run_id = r.id"
             " ORDER BY r.id DESC LIMIT %s",
             (n,),
         ).fetchall()
@@ -123,7 +193,8 @@ def runs(n: int = typer.Option(10, help="How many recent runs.")) -> None:
         typer.echo(
             f"{r['id']:>4}  {r['status']:<8} {r['started_at']:%Y-%m-%d %H:%M}  "
             f"found {r['found']:>3} read {r['read']:>3} skipped {r['skipped']:>3} "
-            f"extracted {r['extracted']:>3}  {r['brief'][:50]}"
+            f"extracted {r['extracted']:>3} scored {r['scored']:>3} ${r['cost_usd']:.4f}  "
+            f"{r['brief'][:50]}"
         )
 
 
@@ -132,9 +203,11 @@ def show(run_id: int) -> None:
     """Every company in a run: state, skip reason, and the extracted profile."""
     with _open_db(load_settings()) as conn:
         rows = conn.execute(
-            "SELECT c.domain, c.state, c.skip_reason, c.skip_detail, p.profile"
+            "SELECT c.domain, c.state, c.skip_reason, c.skip_detail, c.note, p.profile,"
+            " s.fit_score, s.reason, s.confidence"
             " FROM candidates c LEFT JOIN profiles p USING (run_id, domain)"
-            " WHERE c.run_id = %s ORDER BY c.state, c.domain",
+            " LEFT JOIN scores s USING (run_id, domain)"
+            " WHERE c.run_id = %s ORDER BY c.state, s.fit_score DESC NULLS LAST, c.domain",
             (run_id,),
         ).fetchall()
         errors = conn.execute(
@@ -142,15 +215,22 @@ def show(run_id: int) -> None:
             (run_id,),
         ).fetchall()
     for r in rows:
-        line = f"{r['state']:<10} {r['domain']}"
+        line = f"{r['state']:<13} {r['domain']}"
+        if r["fit_score"] is not None:
+            line += f"  fit {r['fit_score']} ({r['confidence']})"
         if r["skip_reason"]:
             line += f"  [{r['skip_reason']}] {r['skip_detail'] or ''}"[:160]
         typer.echo(line)
+        if r["reason"]:
+            for reason_line in r["reason"].splitlines():
+                typer.echo(f"              > {reason_line}")
+        if r["note"]:
+            typer.echo(f"              note: {r['note'][:200]}")
         if p := r["profile"]:
             loc = p.get("location") or {}
             place = ", ".join(filter(None, [loc.get("city"), loc.get("country")])) or "?"
             typer.echo(
-                f"           {p['name']} | {place} | {', '.join(p['services']) or '-'} | "
+                f"              {p['name']} | {place} | {', '.join(p['services']) or '-'} | "
                 f"size: {p.get('size_hint') or '?'} | contact: {p.get('contact_url') or '-'}"
             )
     if errors:

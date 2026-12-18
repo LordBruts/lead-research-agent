@@ -125,12 +125,24 @@ def set_state(
     state: str,
     skip_reason: str | None = None,
     skip_detail: str | None = None,
+    note: str | None = None,
 ) -> None:
     conn.execute(
-        "UPDATE candidates SET state = %s, skip_reason = %s, skip_detail = %s,"
+        "UPDATE candidates SET state = %s, skip_reason = %s, skip_detail = %s, note = %s,"
         " updated_at = now() WHERE run_id = %s AND domain = %s",
-        (state, skip_reason, (skip_detail or "")[:1000] or None, run_id, domain),
+        (
+            state,
+            skip_reason,
+            (skip_detail or "")[:1000] or None,
+            (note or "")[:1000] or None,
+            run_id,
+            domain,
+        ),
     )
+
+
+def set_queries(conn: psycopg.Connection, run_id: int, queries: list[str]) -> None:
+    conn.execute("UPDATE runs SET queries = %s WHERE id = %s", (Jsonb(queries), run_id))
 
 
 def candidates(conn: psycopg.Connection, run_id: int, state: str | None = None) -> list[dict]:
@@ -190,3 +202,96 @@ def save_profile(conn: psycopg.Connection, run_id: int, domain: str, profile: di
         " ON CONFLICT (run_id, domain) DO UPDATE SET profile = EXCLUDED.profile",
         (run_id, domain, Jsonb(json.loads(json.dumps(profile, default=str)))),
     )
+
+
+# ---------------------------------------------------------------- scoring
+
+
+def add_llm_call(
+    conn: psycopg.Connection,
+    run_id: int | None,
+    domain: str | None,
+    purpose: str,
+    record: dict,
+    valid: bool | None,
+) -> int:
+    """Store one HTTP attempt to OpenRouter (see llm.py for the record's keys)."""
+    row = conn.execute(
+        "INSERT INTO llm_calls (run_id, domain, purpose, model, attempt, http_status, provider,"
+        " request, response, output_text, valid, error, cost_usd, prompt_tokens,"
+        " completion_tokens, latency_ms, cost_estimated)"
+        " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id",
+        (
+            run_id,
+            domain,
+            purpose,
+            record["model"],
+            record["attempt"],
+            record.get("http_status"),
+            record.get("provider"),
+            Jsonb(record["request"]),
+            Jsonb(record["response"]) if record.get("response") is not None else None,
+            record.get("output_text"),
+            valid,
+            (record.get("error") or "")[:2000] or None,
+            record.get("cost_usd") or 0,
+            record.get("prompt_tokens"),
+            record.get("completion_tokens"),
+            record.get("latency_ms"),
+            bool(record.get("cost_estimated")),
+        ),
+    ).fetchone()
+    return row["id"]
+
+
+def save_score(
+    conn: psycopg.Connection,
+    run_id: int,
+    domain: str,
+    model: str,
+    score: dict,
+    call_id: int | None,
+) -> None:
+    conn.execute(
+        "INSERT INTO scores (run_id, domain, model, fit_score, reason, confidence, call_id)"
+        " VALUES (%s, %s, %s, %s, %s, %s, %s)"
+        " ON CONFLICT (run_id, domain) DO UPDATE SET model = EXCLUDED.model,"
+        " fit_score = EXCLUDED.fit_score, reason = EXCLUDED.reason,"
+        " confidence = EXCLUDED.confidence, call_id = EXCLUDED.call_id, created_at = now()",
+        (run_id, domain, model, score["fit_score"], score["reason"], score["confidence"], call_id),
+    )
+
+
+def profile_of(conn: psycopg.Connection, run_id: int, domain: str) -> dict | None:
+    row = conn.execute(
+        "SELECT profile FROM profiles WHERE run_id = %s AND domain = %s", (run_id, domain)
+    ).fetchone()
+    return row["profile"] if row else None
+
+
+def lock_run(conn, run_id: int) -> bool:
+    """Claim a run for this connection. False if another live process holds it.
+
+    Postgres drops the lock when the connection ends, so a killed run frees itself.
+    """
+    row = conn.execute("SELECT pg_try_advisory_lock(%s) AS got", (run_id,)).fetchone()
+    return bool(row["got"])
+
+
+def lock_spending(conn) -> bool:
+    """Only one process may spend at a time, or several could pass the limit together.
+
+    Uses the two-number form of the lock, which can't clash with lock_run's run ids.
+    """
+    row = conn.execute("SELECT pg_try_advisory_lock(7001, 1) AS got").fetchone()
+    return bool(row["got"])
+
+
+def recorded_spend(conn) -> float:
+    """Everything llm_calls says was spent, whichever key paid (estimates included)."""
+    row = conn.execute("SELECT coalesce(sum(cost_usd), 0)::float AS usd FROM llm_calls").fetchone()
+    return row["usd"]
+
+
+def run_row(conn: psycopg.Connection, run_id: int) -> dict | None:
+    return conn.execute("SELECT * FROM runs WHERE id = %s", (run_id,)).fetchone()

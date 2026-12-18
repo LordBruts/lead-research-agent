@@ -1,4 +1,4 @@
-"""The run: brief -> SEARCH -> pick candidates -> READ -> EXTRACT (-> SCORE -> SEND later).
+"""The run: brief -> (PLAN queries) -> SEARCH -> pick -> READ -> EXTRACT -> SCORE (-> SEND).
 
 Each stage writes to Postgres as it finishes, so a crash leaves an honest partial
 record. The run always ends with the "no silent drops" sweep: any candidate not in a
@@ -22,14 +22,23 @@ from .checks import scrub
 from .crawl import crawl_sites
 from .domains import home_url, registrable_domain
 from .extract import ExtractError, build_profile
+from .llm import Budget, ContentFlagged, LLMError, OpenRouter, storable
+from .score import (
+    QUERY_SCHEMA,
+    SCORE_SCHEMA,
+    FitScore,
+    QueryPlan,
+    ask_validated,
+    query_messages,
+    score_messages,
+)
 from .search import interleave, search_all
 from .settings import Settings
 
-# States a candidate may end a run in. "found" or "read" left over means something
-# was dropped on the floor.
-# TODO(task 3): drop "extracted" once scoring exists. Until then extraction is the last
-# stage, so it is final; afterwards it must not be, or unscored runs would pass.
-FINAL_STATES = {"skipped", "extracted", "pending_score", "scored", "needs_review"}
+# States a candidate may end a run in. "found", "read" or "extracted" left over means
+# something was dropped on the floor. pending_score is final for the run: it is an
+# honest "not scored yet" (spend cap, out of credit...), resumable with `score RUN_ID`.
+FINAL_STATES = {"skipped", "pending_score", "scored", "needs_review"}
 
 
 class StageFailure(Exception):
@@ -44,6 +53,7 @@ class RunReport:
     skipped_by_reason: dict = field(default_factory=dict)
     error: str | None = None
     crawl_log: str | None = None
+    queries: list[str] = field(default_factory=list)
 
 
 def run_pipeline(
@@ -54,14 +64,25 @@ def run_pipeline(
     location_hints: list[str] | None = None,
     echo: Callable[[str], None] = print,
 ) -> RunReport:
+    """Run a brief end to end. With no `queries`, the LLM writes them from the brief."""
     conn = db.connect(settings)  # a failure here has nothing to record yet; the CLI scrubs it
     run_id = db.create_run(conn, brief, queries, settings.config.model_dump(mode="json"))
+    db.lock_run(conn, run_id)  # so `score N` can't touch a run that is still going
     echo(f"run {run_id}: {brief!r}")
     status, error, crawl_log = "ok", None, None
     try:
+        scorer = Scorer.open(settings, conn, echo)  # spend guard first: may refuse to spend
+        if not queries:
+            queries, planned_hints = scorer.plan(conn, run_id, brief)
+            db.set_queries(conn, run_id, queries)
+            location_hints = location_hints or planned_hints
+            echo(f"  plan: {len(queries)} queries: " + " | ".join(queries))
         picked = _search_and_pick(settings, conn, run_id, queries, limit, echo)
         crawl_log = _read(settings, conn, run_id, picked, echo)
         _extract(settings, conn, run_id, location_hints or [], echo)
+        stop = scorer.score_run(conn, run_id, brief)
+        if stop:
+            status, error = "partial", scrub(stop, settings)
     except StageFailure as exc:
         status, error = "failed", scrub(str(exc), settings)
     except Exception as exc:  # noqa: BLE001 - record, never lose, an unexpected crash
@@ -69,10 +90,59 @@ def run_pipeline(
         _try(
             lambda: db.log_error(conn, run_id, "pipeline", scrub(traceback.format_exc(), settings))
         )
+    return _finish(settings, conn, run_id, status, error, crawl_log, queries)
 
+
+def resume_scoring(
+    settings: Settings, run_id: int, echo: Callable[[str], None] = print
+) -> RunReport:
+    """Score a past run's pending_score companies (after a spend cap, outage...)."""
+    conn = db.connect(settings)
+    if not db.lock_run(conn, run_id):
+        conn.close()
+        raise StageFailure(f"run {run_id} is still in progress; wait for it to finish")
+    run = db.run_row(conn, run_id)  # read under the lock, so it can't be out of date
+    if run is None:
+        conn.close()
+        raise StageFailure(f"no run {run_id}")
+    echo(f"run {run_id}: resuming scoring for {run['brief']!r}")
+    status, error = run["status"], run["error"]
+    if status == "running":  # we hold its lock, so the process that ran it is gone
+        status, error = "failed", "the run was interrupted before it finished"
+    try:
+        if not _to_score(conn, run_id):
+            echo("  score: nothing to score")  # so nothing is repaired: the status stands
+        else:
+            stop = Scorer.open(settings, conn, echo).score_run(conn, run_id, run["brief"])
+            # Scoring can only repair scoring. Companies lost to an earlier crash, or
+            # never read because of it, keep the run from becoming ok.
+            lost = [
+                c
+                for c in db.candidates(conn, run_id)
+                if c["state"] in ("found", "read") or c["skip_reason"] == "pipeline_error"
+            ]
+            if stop:
+                status, error = "partial", scrub(stop, settings)
+            elif lost:
+                status, error = "partial", error or f"{len(lost)} company(ies) lost to a crash"
+            else:
+                status, error = "ok", None
+    except Exception as exc:  # noqa: BLE001 - record, never lose, an unexpected crash
+        status, error = "failed", scrub(f"{type(exc).__name__}: {exc}", settings)[:500]
+        _try(lambda: db.log_error(conn, run_id, "score", scrub(traceback.format_exc(), settings)))
+    return _finish(settings, conn, run_id, status, error, None, run["queries"] or [])
+
+
+def _finish(settings, conn, run_id, status, error, crawl_log, queries) -> RunReport:
     # The ledger may be on a dead connection after a crash: finish on a fresh one if so.
     if conn.closed or conn.broken:
         conn = db.connect(settings)
+    # A company already extracted lost nothing: it waits for `score RUN_ID`.
+    for c in db.candidates(conn, run_id, "extracted"):
+        note = f"not scored: {error or 'the scoring stage did not reach it'}"
+        db.set_state(conn, run_id, c["domain"], "pending_score", note=note)
+        if status == "ok":
+            status, error = "partial", "some companies were not scored"
     leftovers = [c for c in db.candidates(conn, run_id) if c["state"] not in FINAL_STATES]
     if leftovers:
         why = error or "not finished by any stage (pipeline bug)"
@@ -95,7 +165,7 @@ def run_pipeline(
     clean = {k: v for k, v in summary.items() if k not in ("run_id", "status")}
     db.finish_run(conn, run_id, status, {**clean, "skipped_by_reason": by_reason}, error)
     conn.close()
-    return RunReport(run_id, status, clean, by_reason, error, crawl_log)
+    return RunReport(run_id, status, clean, by_reason, error, crawl_log, list(queries))
 
 
 def _try(fn: Callable[[], object]) -> None:
@@ -210,3 +280,165 @@ def _extract(settings, conn, run_id, location_hints, echo) -> None:
         db.set_state(conn, run_id, domain, "extracted")
         ok += 1
     echo(f"  extract: {ok} valid profiles")
+
+
+# ---------------------------------------------------------------- scoring
+
+
+# This many companies in a row failing means the service is down, not the companies.
+MAX_FAILURES_IN_A_ROW = 2
+
+
+def _to_score(conn, run_id: int) -> list[dict]:
+    return db.candidates(conn, run_id, "extracted") + db.candidates(conn, run_id, "pending_score")
+
+
+class Scorer:
+    """The LLM side of a run: query planning and fit scoring, under one budget.
+
+    open() applies the user's spending rule before anything is spent: this run may
+    spend at most min(max_spend_usd_per_run, total_spend_alert_usd - lifetime spend).
+    If the key's lifetime spend can't be read, nothing is spent (no silent fallback).
+    Lifetime spend is the larger of OpenRouter's figure for the key and our own records,
+    so a new key doesn't reset it. One process spends at a time: the lock is held until
+    the connection closes.
+    """
+
+    def __init__(self, settings: Settings, router: OpenRouter | None, refusal: str | None, echo):
+        self.settings, self.router, self.refusal, self.echo = settings, router, refusal, echo
+        self.model = settings.config.models.active
+
+    @classmethod
+    def open(cls, settings: Settings, conn, echo) -> Scorer:
+        cfg = settings.config.scoring
+        if not settings.openrouter_api_key:
+            return cls(settings, None, "OPENROUTER_API_KEY is not set in .env", echo)
+        if not db.lock_spending(conn):
+            return cls(settings, None, "another run or eval is spending; try again after it", echo)
+        router = OpenRouter(settings, Budget(cap_usd=cfg.max_spend_usd_per_run))
+        lifetime = router.lifetime_spend()
+        if lifetime is None:
+            return cls(settings, None, "could not read the key's total spend; not spending", echo)
+        lifetime = max(lifetime, db.recorded_spend(conn))
+        room = cfg.total_spend_alert_usd - lifetime
+        if room <= 0:
+            return cls(
+                settings,
+                None,
+                f"total OpenRouter spend ${lifetime:.4f} has reached the "
+                f"${cfg.total_spend_alert_usd:.2f} limit: ask the user before raising "
+                "scoring.total_spend_alert_usd",
+                echo,
+            )
+        router.budget.cap_usd = min(cfg.max_spend_usd_per_run, room)
+        return cls(settings, router, None, echo)
+
+    def _log(self, conn, run_id, domain, purpose):
+        return lambda record, valid: db.add_llm_call(conn, run_id, domain, purpose, record, valid)
+
+    def plan(self, conn, run_id: int, brief: str) -> tuple[list[str], list[str]]:
+        """Brief -> search queries. Without them the run can't start, so failures fail it."""
+        if self.router is None:
+            raise StageFailure(f"can't plan queries: {self.refusal} (or pass -q)")
+        try:
+            judged = ask_validated(
+                self.router,
+                self.model,
+                query_messages(brief),
+                "search_plan",
+                QUERY_SCHEMA,
+                QueryPlan,
+                self.settings.config.scoring.invalid_output_retries,
+                on_attempt=self._log(conn, run_id, None, "queries"),
+            )
+        except LLMError as exc:
+            raise StageFailure(f"can't plan queries: {exc.kind}: {exc} (or pass -q)") from exc
+        if judged.value is None:
+            raise StageFailure(
+                "the model gave no valid query plan: "
+                + " | ".join(judged.problems)
+                + " (or pass -q)"
+            )
+        return judged.value.queries, judged.value.location_hints
+
+    def score_run(self, conn, run_id: int, brief: str) -> str | None:
+        """Score every extracted (or pending) company. Returns why it stopped early, if so."""
+        todo = _to_score(conn, run_id)
+        if not todo:
+            self.echo("  score: nothing to score")
+            return None
+        stop = None if self.router else f"not scored: {self.refusal}"
+        counts = Counter()
+        failed: list[tuple[str, str]] = []  # companies that failed on their own, and why
+        in_a_row = 0
+
+        def pend(domain: str, note: str) -> None:
+            db.set_state(conn, run_id, domain, "pending_score", note=note)
+
+        for cand in todo:
+            domain = cand["domain"]
+            if stop:
+                pend(domain, stop)
+                continue
+            try:
+                outcome = self._score_one(conn, run_id, brief, domain)
+            except Exception as exc:  # noqa: BLE001 - one company must not sink the rest
+                if conn.closed or conn.broken:
+                    raise  # nothing can be recorded; run_pipeline finishes on a new connection
+                kind = exc.kind if isinstance(exc, LLMError) else type(exc).__name__
+                why = scrub(f"{kind}: {exc}", self.settings)
+                db.log_error(conn, run_id, "score", why, domain)
+                in_a_row += 1
+                failed.append((domain, why))
+                if getattr(exc, "stage_wide", False):
+                    stop = f"scoring stopped ({why})"
+                elif in_a_row >= MAX_FAILURES_IN_A_ROW:
+                    stop = f"scoring stopped after {in_a_row} failures in a row ({why})"
+                continue
+            in_a_row = 0
+            counts[outcome] += 1
+        # Written last, so a resume tries every other waiting company before these.
+        for domain, why in failed:
+            pend(domain, why)
+
+        pending = len(_to_score(conn, run_id))
+        budget = self.router.budget if self.router else None
+        self.echo(
+            f"  score: {counts['scored']} scored, {counts['needs_review']} needs_review, "
+            f"{pending} pending_score with {self.model} "
+            f"(${budget.spent_usd if budget else 0:.4f})" + (f"\n  {stop}" if stop else "")
+        )
+        if budget and (over := budget.over_cap()):
+            self.echo(f"  WARNING: {over}")
+            db.log_error(conn, run_id, "score", over)
+        if pending:
+            why = stop or "; ".join(f"{d}: {w}" for d, w in failed)[:400]
+            return f"{pending} company(ies) left pending_score: {why}"
+        return None
+
+    def _score_one(self, conn, run_id: int, brief: str, domain: str) -> str:
+        """Judge one company and store the outcome. Returns its new state."""
+        try:
+            judged = ask_validated(
+                self.router,
+                self.model,
+                score_messages(brief, db.profile_of(conn, run_id, domain)),
+                "fit_score",
+                SCORE_SCHEMA,
+                FitScore,
+                self.settings.config.scoring.invalid_output_retries,
+                on_attempt=self._log(conn, run_id, domain, "score"),
+            )
+        except ContentFlagged as exc:  # asking again won't help: a person should look
+            note = scrub(str(exc), self.settings)
+        else:
+            if judged.value is not None:
+                score = judged.value.model_dump()
+                db.save_score(conn, run_id, domain, self.model, score, judged.accepted_call_id)
+                db.set_state(conn, run_id, domain, "scored")
+                return "scored"
+            note = scrub("invalid replies: " + " | ".join(judged.problems), self.settings)
+            note = storable(note)
+        db.set_state(conn, run_id, domain, "needs_review", note=note)
+        db.log_error(conn, run_id, "score", note, domain)
+        return "needs_review"

@@ -209,6 +209,30 @@ def _clean_name(name: str | None, domain: str) -> str | None:
     return name
 
 
+def _matches_domain(name: str, domain: str) -> bool:
+    """True if the name shares a word (3+ letters) or its initials with the domain."""
+    label = re.sub(r"[^a-z0-9]", "", domain.split(".")[0].lower())
+    words = re.findall(r"[a-z0-9]+", name.lower())
+    initials = "".join(w[0] for w in words)
+    return any(len(w) >= 3 and w in label for w in words) or (
+        len(initials) >= 2 and label.startswith(initials)
+    )
+
+
+def _unbacked(name: str, title: str, domain: str) -> str | None:
+    """The title's own name for the firm, if `name` has no support and the title does.
+
+    Some sites put the owner's personal name in the company's structured data (seen
+    2026-12-19). We keep no personal names, so a name found in neither the domain nor the
+    title gives way to a title part that matches the domain. With no such part the
+    published name stands: a trading name can differ from the domain.
+    """
+    if _matches_domain(name, domain) or name.lower() in title.lower():
+        return None
+    parts = [part.strip() for part in TITLE_SPLIT.split(title)]
+    return next((part for part in parts if part and _matches_domain(part, domain)), None)
+
+
 def find_services(text: str, vocabulary: dict[str, list[str]]) -> list[str]:
     lowered = f" {text.lower()} "
     found = []
@@ -293,10 +317,14 @@ def build_profile(
                 return value
         return None
 
-    name = pick(
-        "name",
+    title = home.get("title") or ""
+    published = [
         (_clean_name(_text(org.get("name")), domain), "json-ld"),
         (_clean_name(home.get("site_name"), domain), "og:site_name"),
+    ]
+    name = pick(
+        "name",
+        *[(v, src) for v, src in published if v and not _unbacked(v, title, domain)],
         (name_from_title(home.get("title") or "", domain), "title"),
         (domain.split(".")[0].replace("-", " ").title(), "domain"),
         # a keyword-stuffed 200-char JSON-LD name falls back to og:site_name, title...

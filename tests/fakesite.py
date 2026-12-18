@@ -46,12 +46,29 @@ class FakeSite:
     def __init__(self, routes: dict[str, Route]):
         self.routes = routes
         self.requested: list[str] = []
+        self.posted: list[tuple[str, dict, dict]] = []  # (path, headers, JSON body)
         site = self
 
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self):  # noqa: N802 - http.server API
                 site.requested.append(self.path)
-                status, headers, body = site.route_for(self.path)
+                self._answer(site.route_for(self.path))
+
+            def do_POST(self):  # noqa: N802 - http.server API
+                length = int(self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(length).decode() if length else ""
+                try:
+                    body = json.loads(raw) if raw else {}
+                except ValueError:
+                    body = {"_raw": raw}
+                site.requested.append(self.path)
+                site.posted.append((self.path, dict(self.headers), body))
+                route = site.route_for(self.path)
+                # A route may be a function of the request body: a fake API.
+                self._answer(route(body) if callable(route) else route)
+
+            def _answer(self, route):
+                status, headers, body = route
                 data = body.encode()
                 self.send_response(status)
                 for k, v in headers.items():
@@ -66,7 +83,7 @@ class FakeSite:
         self.server = _FastServer(("127.0.0.1", 0), Handler)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
 
-    def route_for(self, path: str) -> Route:
+    def route_for(self, path: str):
         """Exact path first, then the longest route ending in '*' that prefixes it."""
         if path in self.routes:
             return self.routes[path]
