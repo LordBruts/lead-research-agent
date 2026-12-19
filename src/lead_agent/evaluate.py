@@ -28,15 +28,8 @@ from . import db
 from .checks import scrub
 from .llm import LLMError
 from .pipeline import Scorer, StageFailure
-from .score import SCORE_SCHEMA, FitScore, ask_validated, score_messages
+from .score import SCORE_SCHEMA, Band, FitScore, ask_validated, band, score_messages
 from .settings import Settings
-
-Band = Literal["good", "partial", "poor"]
-
-
-def band(score: int) -> Band:
-    """The same cut-offs as the score bands in score.SCORE_SYSTEM."""
-    return "good" if score >= 80 else "partial" if score >= 50 else "poor"
 
 
 class Firm(BaseModel):

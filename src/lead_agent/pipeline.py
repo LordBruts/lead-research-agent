@@ -1,4 +1,4 @@
-"""The run: brief -> (PLAN queries) -> SEARCH -> pick -> READ -> EXTRACT -> SCORE (-> SEND).
+"""The run: brief -> (PLAN queries) -> SEARCH -> pick -> READ -> EXTRACT -> SCORE -> SEND.
 
 Each stage writes to Postgres as it finishes, so a crash leaves an honest partial
 record. The run always ends with the "no silent drops" sweep: any candidate not in a
@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 
 import httpx
 
-from . import db
+from . import db, sync
 from .checks import scrub
 from .crawl import crawl_sites
 from .domains import home_url, registrable_domain
@@ -77,10 +77,11 @@ def run_pipeline(
             db.set_queries(conn, run_id, queries)
             location_hints = location_hints or planned_hints
             echo(f"  plan: {len(queries)} queries: " + " | ".join(queries))
-        picked = _search_and_pick(settings, conn, run_id, queries, limit, echo)
+        picked = _search_and_pick(settings, conn, run_id, brief, queries, limit, echo)
         crawl_log = _read(settings, conn, run_id, picked, echo)
         _extract(settings, conn, run_id, location_hints or [], echo)
         stop = scorer.score_run(conn, run_id, brief)
+        stop = _join(stop, _send(settings, conn, run_id, echo))
         if stop:
             status, error = "partial", scrub(stop, settings)
     except StageFailure as exc:
@@ -114,6 +115,7 @@ def resume_scoring(
             echo("  score: nothing to score")  # so nothing is repaired: the status stands
         else:
             stop = Scorer.open(settings, conn, echo).score_run(conn, run_id, run["brief"])
+            stop = _join(stop, _send(settings, conn, run_id, echo))
             # Scoring can only repair scoring. Companies lost to an earlier crash, or
             # never read because of it, keep the run from becoming ok.
             lost = [
@@ -160,12 +162,38 @@ def _finish(settings, conn, run_id, status, error, crawl_log, queries) -> RunRep
             + ", ".join(c["domain"] for c in leftovers),
         )
 
+    # Every scored company needs a CRM state, even if SEND never ran (a crash after
+    # scoring): queue it now, so `lead-agent sync` sends it and the summary shows it.
+    sync.queue_run(settings, conn, run_id)
+
     summary = db.summary(conn, run_id)
     by_reason = dict(Counter(c["skip_reason"] for c in db.candidates(conn, run_id, "skipped")))
     clean = {k: v for k, v in summary.items() if k not in ("run_id", "status")}
     db.finish_run(conn, run_id, status, {**clean, "skipped_by_reason": by_reason}, error)
     conn.close()
     return RunReport(run_id, status, clean, by_reason, error, crawl_log, list(queries))
+
+
+def _join(*problems: str | None) -> str | None:
+    return "; ".join(p for p in problems if p) or None
+
+
+def _send(settings, conn, run_id: int, echo) -> str | None:
+    """SEND: queue this run's scored companies, then send everything pending_sync
+    (earlier runs' leftovers too). Returns why this run's companies didn't all go."""
+    sync.queue_run(settings, conn, run_id)
+    report = sync.send_pending(settings, conn, echo, log_run=run_id)
+    waiting = [
+        c for c in db.candidates(conn, run_id) if c["crm_state"] in ("pending_sync", "rejected")
+    ]
+    if not waiting:
+        return None
+    pending = sum(c["crm_state"] == "pending_sync" for c in waiting)
+    rejected = len(waiting) - pending
+    parts = [f"{pending} company(ies) left pending_sync"] if pending else []
+    if rejected:
+        parts.append(f"{rejected} rejected by Twenty (see `show {run_id}`)")
+    return ", ".join(parts) + (f": {report.stop}" if report.stop and pending else "")
 
 
 def _try(fn: Callable[[], object]) -> None:
@@ -179,7 +207,7 @@ def _try(fn: Callable[[], object]) -> None:
 # ---------------------------------------------------------------- stages
 
 
-def _search_and_pick(settings, conn, run_id, queries, limit, echo) -> list[dict]:
+def _search_and_pick(settings, conn, run_id, brief, queries, limit, echo) -> list[dict]:
     with httpx.Client(
         timeout=settings.config.agent.http_timeout_s,
         headers={"User-Agent": settings.config.agent.user_agent},
@@ -212,6 +240,7 @@ def _search_and_pick(settings, conn, run_id, queries, limit, echo) -> list[dict]
         raise StageFailure("search returned no results at all; see run_errors")
 
     blocklist = settings.config.blocklist
+    known = db.known_domains(conn, brief, run_id, settings.config.run.known_for_days)
     picked: list[dict] = []
     seen: set[str] = set()
     for hit in interleave(outcome.hits):
@@ -223,6 +252,17 @@ def _search_and_pick(settings, conn, run_id, queries, limit, echo) -> list[dict]
         if category := blocklist.category(domain):
             db.add_candidate(
                 conn, run_id, domain, home, hit.url, "skipped", "blocklisted", category
+            )
+        elif domain in known:  # judged already: no re-read, no re-spend, limit kept for new
+            db.add_candidate(
+                conn,
+                run_id,
+                domain,
+                home,
+                hit.url,
+                "skipped",
+                "already_known",
+                f"judged for this brief in run {known[domain]}",
             )
         elif len(picked) >= limit:
             db.add_candidate(
@@ -238,7 +278,11 @@ def _search_and_pick(settings, conn, run_id, queries, limit, echo) -> list[dict]
         else:
             db.add_candidate(conn, run_id, domain, home, hit.url)
             picked.append({"domain": domain, "home_url": home})
-    echo(f"  picked: {len(picked)} companies to read ({len(seen)} unique domains found)")
+    echo(
+        f"  picked: {len(picked)} companies to read ({len(seen)} unique domains found"
+        + (f", {sum(d in known for d in seen)} already known" if known else "")
+        + ")"
+    )
     return picked
 
 

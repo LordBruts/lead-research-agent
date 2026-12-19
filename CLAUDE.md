@@ -94,8 +94,12 @@ python3.13 -m venv .venv && .venv/bin/pip install -e ".[dev]"
 .venv/bin/lead-agent check            # check every service before a run
 .venv/bin/lead-agent run "BRIEF"      # full run; the LLM plans the queries unless -q is given
 .venv/bin/lead-agent score RUN_ID     # finish scoring a run's pending_score companies
+.venv/bin/lead-agent twenty setup     # once: create the 7 custom Company fields (never edits one)
+.venv/bin/lead-agent sync             # send every pending_sync company (after a Twenty outage)
 .venv/bin/lead-agent eval --labels    # show the eval labels (free); without --labels it spends
-.venv/bin/pytest                      # tests (no network, made-up firms only)
+.venv/bin/pytest                      # tests (no network, made-up firms only; conftest.py
+                                      # points TWENTY_URL at a dead port, so no test can
+                                      # reach the real CRM: tests use tests/faketwenty.py)
 ```
 
 ## Verified facts (re-check when versions change)
@@ -108,6 +112,16 @@ python3.13 -m venv .venv && .venv/bin/pip install -e ".[dev]"
 - Twenty v2.73.0: REST `?upsert=true` on create and batch create; `Company.domainName` has a
   unique index (live rows only, so a soft-deleted company does not block a new one). API limit
   100 requests/minute; **max 100 records per mutation** (`MUTATION_MAXIMUM_AFFECTED_RECORDS`).
+  Checked live 2026-12-19 with a made-up company (then deleted): upsert matches on domain after
+  normalising it (`https://`, `www.`, case); a matched upsert overwrites only the fields sent;
+  an upsert next to a *binned* company creates a second one; binned rows are listed with
+  `deletedAt[is]:NOT_NULL`. **Lookup filters compare the stored text exactly** (`[in]` with
+  `stripe.com` finds Stripe, `https://stripe.com` does not), and a hand-made company keeps
+  what the user typed, so `find()` uses `or(domainName.primaryLinkUrl[ilike]:"%d%",...)`
+  (case-insensitive) and keeps only exact matches after normalising. Lists come in pages:
+  `limit` max 200, `pageInfo.hasNextPage`/`endCursor`, continued with `starting_after`.
+  Company has **no employees field** in this version (hence the custom `staffCount`).
+  The SELECT option values follow `^[A-Z0-9]+_[A-Z0-9]+$` (`FIT_GOOD`, `CONF_LOW`).
 - tldextract (task 2) must be built with `TLDExtract(suffix_list_urls=())` so it uses its
   bundled public-suffix snapshot instead of downloading one.
 - SearXNG: JSON output must be listed in `search.formats`, otherwise `format=json` returns 403.
@@ -115,6 +129,30 @@ python3.13 -m venv .venv && .venv/bin/pip install -e ".[dev]"
 ## Learnings
 
 Record what broke and what fixed it, newest first, with the date.
+
+- **2026-12-19: the task 4 review (Opus, medium) found 6 faults; lessons kept here.**
+  - *Queue at the end, not only in the happy path.* Scored companies got a CRM state only
+    when SEND ran, so a crash after scoring (or rows from before migration 006) left them
+    in no state that any command would send. `_finish` now queues every run, and each sync
+    first queues any scored company still without a CRM state.
+  - *Check how a filter matches, not only how a write matches.* Upsert normalises domains;
+    the lookup filter does not. Fakes must store what users type, not a tidy form, or they
+    hide this.
+  - *A 400 is about one record only if you can tell which.* A rejected lookup now falls back
+    to one domain at a time; before, one odd domain stalled every later batch for ever.
+  - *Every retry needs an end.* "Left out of Twenty's reply" now becomes rejected the second
+    time instead of retrying on every run.
+  - *Follow pages.* Binned copies of a domain are not unique and can fill a page.
+
+- **2026-12-19: Twenty's delete flag is `soft_delete`, and an unknown query parameter is
+  ignored.** `?softDelete=true` deleted a test record *permanently* (the default). Read the
+  parameter names from Twenty's own spec (`/rest/open-api/core`), never guess them; the agent
+  itself never deletes.
+- **2026-12-19: the secret scrubber hides any 6+ character run shared with a secret.** A test
+  key starting "twenty-" made the error text say "run `lead-agent *** setup`". Fake keys in
+  tests must not contain ordinary words (real Twenty keys are JWTs, `eyJ...`).
+- **2026-12-19: a circular import** (sync -> evaluate -> pipeline -> sync) came from `band()`
+  living in evaluate.py; the score bands belong with the scoring rules in score.py.
 
 - **2026-12-19: the task 3 review (Opus, medium) found 10 faults; lessons kept here.**
   - *Give every error a scope.* An error about one company (bad reply, flagged content) must

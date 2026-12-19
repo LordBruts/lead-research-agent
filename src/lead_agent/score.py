@@ -23,6 +23,14 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 
 from .llm import AttemptHook, LLMError, OpenRouter, storable
 
+Band = Literal["good", "partial", "poor"]
+
+
+def band(score: int) -> Band:
+    """The same cut-offs as the score bands in score.SCORE_SYSTEM."""
+    return "good" if score >= 80 else "partial" if score >= 50 else "poor"
+
+
 # ---------------------------------------------------------------- fit score
 
 SCORE_SCHEMA = {

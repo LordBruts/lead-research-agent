@@ -45,6 +45,23 @@ max_backoff_s = 60
 # then the company is marked needs_review.
 invalid_output_retries = 1
 
+[twenty]
+# The SEND stage: upsert scored companies into the self-hosted Twenty CRM, matched by
+# domain (Twenty normalises https://, www. and case), so a second run adds 0 duplicates.
+# URL and key come from TWENTY_URL / TWENTY_PORT and TWENTY_API_KEY in .env.
+# Companies scoring below this stay out of the CRM (recorded as below_threshold).
+# 50 = "partial" and "good" go in, "poor" doesn't.
+min_fit_score = 50
+# Records per batch upsert (Twenty's maximum is 100 per mutation).
+batch_size = 50
+# Twenty allows 100 API calls a minute and sends no rate-limit headers, so we pace
+# ourselves: at least this long between calls.
+min_interval_s = 0.7
+# Network errors, 429 and 5xx: attempts per call, backing off up to max_backoff_s.
+# If Twenty is still unavailable, the companies stay pending_sync for the next run.
+max_attempts_per_call = 3
+max_backoff_s = 20
+
 [database]
 # The agent's own Postgres (docker-compose service lead-db). Port and password come
 # from LEAD_DB_PORT and LEAD_DB_PASSWORD in .env; LEAD_DB_URL overrides all of it (CI).
@@ -59,6 +76,10 @@ searxng_probe_query = "managed IT support company Manchester"
 [run]
 # Companies read per run unless `lead-agent run --limit` says otherwise.
 max_candidates = 10
+# A company already scored for the same brief (case and spacing ignored) within this
+# many days is skipped as already_known before reading: no crawl, no LLM spend, and the
+# run's limit goes to new companies. 0 turns dedupe off.
+known_for_days = 30
 
 [search]
 # SearXNG results pages fetched per query (each page holds roughly 10-20 results).
@@ -144,6 +165,8 @@ media_and_platforms = [
   "cambridge.org", "merriam-webster.com", "dictionary.com", "collinsdictionary.com",
   "oxfordlearnersdictionaries.com", "thefreedictionary.com", "britannica.com", "investopedia.com", "techtarget.com",
   "coursera.org",
+  # software platforms that rank for agency searches (seen in run 7)
+  "github.com", "gitlab.com",
 ]
 # Any domain ending with one of these is public sector or education, never a lead.
 suffixes = [".gov.uk", ".gov", ".nhs.uk", ".ac.uk", ".edu", ".police.uk", ".sch.uk"]

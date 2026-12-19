@@ -7,12 +7,10 @@ project's lead-db locally, a service container in CI); skipped with a reason if 
 
 import json
 import shutil
-import uuid
 from pathlib import Path
 
 import psycopg
 import pytest
-from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
 from lead_agent import db, domains, pipeline
 from lead_agent.settings import load_settings
@@ -22,26 +20,10 @@ from fakesite import FakeSite, brindlewood_routes, html, page, text
 ROOT = Path(__file__).resolve().parents[1]
 
 
-@pytest.fixture
-def test_db(monkeypatch):
-    """Create a throwaway database next to lead_agent, migrate it, drop it afterwards."""
-    base = load_settings(ROOT).db_conninfo()
-    name = f"lead_agent_test_{uuid.uuid4().hex[:8]}"
-    try:
-        admin = psycopg.connect(base, autocommit=True)
-    except psycopg.OperationalError as exc:
-        pytest.skip(f"no Postgres for the pipeline test: {str(exc).splitlines()[0]}")
-    admin.execute(f'CREATE DATABASE "{name}"')
-    params = conninfo_to_dict(base)
-    params["dbname"] = name
-    url = make_conninfo(**params)
-    try:
-        with psycopg.connect(url, autocommit=True) as conn:
-            db.migrate(conn, ROOT / "sql")
-        yield url
-    finally:
-        admin.execute(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
-        admin.close()
+@pytest.fixture(autouse=True)
+def _crm(twenty):
+    """Every pipeline test has a working (fake) Twenty unless it says otherwise."""
+    return twenty
 
 
 DEAD = "http://127.0.0.1:9"  # nothing listens here: a forgotten fake can't reach the real API

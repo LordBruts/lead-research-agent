@@ -59,4 +59,4 @@ extend-immutable-calls = ["typer.Option", "typer.Argument"]
 [tool.ruff.lint.isort]
 known-first-party = ["lead_agent"]
 # helper modules in tests/ (tests/ is on pytest's pythonpath)
-known-local-folder = ["fakesite", "test_pipeline"]
+known-local-folder = ["fakesite", "faketwenty", "test_pipeline"]

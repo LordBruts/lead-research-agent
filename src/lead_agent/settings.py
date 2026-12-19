@@ -96,6 +96,15 @@ class CheckConfig(_Strict):
 
 class RunConfig(_Strict):
     max_candidates: int = Field(ge=1, le=1000)
+    known_for_days: int = Field(ge=0, le=3650)
+
+
+class TwentyConfig(_Strict):
+    min_fit_score: int = Field(ge=0, le=100)
+    batch_size: int = Field(ge=1, le=100)  # Twenty: at most 100 records per mutation
+    min_interval_s: float = Field(ge=0.6, le=60)  # Twenty: 100 calls a minute
+    max_attempts_per_call: int = Field(ge=1, le=10)
+    max_backoff_s: float = Field(ge=0, le=600)
 
 
 class SearchConfig(_Strict):
@@ -155,6 +164,7 @@ class AppConfig(_Strict):
     models: ModelsConfig
     openrouter: OpenRouterConfig
     scoring: ScoringConfig
+    twenty: TwentyConfig
     database: DatabaseConfig
     check: CheckConfig
     run: RunConfig

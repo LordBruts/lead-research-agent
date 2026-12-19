@@ -9,7 +9,7 @@ import pytest
 from lead_agent.evaluate import ModelReport, band, evaluate, load_eval_set
 from lead_agent.settings import load_settings
 
-from test_pipeline import FIT, JSON, _fast_project, _rows, fake_openrouter, test_db  # noqa: F401
+from test_pipeline import FIT, JSON, _fast_project, _rows, fake_openrouter
 
 ROOT = Path(__file__).resolve().parents[1]
 

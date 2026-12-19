@@ -295,3 +295,93 @@ def recorded_spend(conn) -> float:
 
 def run_row(conn: psycopg.Connection, run_id: int) -> dict | None:
     return conn.execute("SELECT * FROM runs WHERE id = %s", (run_id,)).fetchone()
+
+
+# ---------------------------------------------------------------- dedupe + CRM sync
+
+
+def known_domains(conn, brief: str, run_id: int, days: int) -> dict[str, int]:
+    """Domains already judged for this brief (case/spacing ignored) in the last `days`
+    days, by an earlier run: {domain: that run's id}. Judged = scored, needs_review, or
+    waiting in pending_score (resumable with `score RUN_ID`, so not worth re-reading)."""
+    if days <= 0:
+        return {}
+    rows = conn.execute(
+        "SELECT DISTINCT ON (c.domain) c.domain, c.run_id FROM candidates c"
+        " JOIN runs r ON r.id = c.run_id"
+        " WHERE brief_key(r.brief) = brief_key(%s) AND c.run_id <> %s"
+        "   AND c.state IN ('pending_score', 'scored', 'needs_review')"
+        "   AND c.updated_at > now() - make_interval(days => %s)"
+        " ORDER BY c.domain, c.run_id DESC",
+        (brief, run_id, days),
+    ).fetchall()
+    return {r["domain"]: r["run_id"] for r in rows}
+
+
+def queue_for_crm(conn, run_id: int | None, min_fit_score: int) -> None:
+    """Mark newly scored companies pending_sync, or below_threshold: one run's, or
+    (run_id None) every run's. Rows that already have a CRM state are left alone."""
+    conn.execute(
+        "UPDATE candidates c SET crm_state = CASE WHEN s.fit_score >= %s"
+        "   THEN 'pending_sync' ELSE 'below_threshold' END,"
+        " crm_note = CASE WHEN s.fit_score >= %s THEN NULL"
+        "   ELSE 'fit score ' || s.fit_score || ' is below twenty.min_fit_score ' || %s END"
+        " FROM scores s"
+        " WHERE s.run_id = c.run_id AND s.domain = c.domain"
+        "   AND (%s::bigint IS NULL OR c.run_id = %s)"
+        "   AND c.state = 'scored' AND c.crm_state IS NULL",
+        (min_fit_score, min_fit_score, str(min_fit_score), run_id, run_id),
+    )
+
+
+def pending_sync(conn) -> list[dict]:
+    """Every pending_sync company, newest run first within each domain, with what the
+    CRM needs: the brief, the accepted score and the profile."""
+    return conn.execute(
+        "SELECT c.run_id, c.domain, c.crm_attempts, c.crm_note, r.brief, s.fit_score, s.reason,"
+        "       s.confidence, s.created_at AS scored_at, p.profile"
+        " FROM candidates c"
+        " JOIN runs r ON r.id = c.run_id"
+        " JOIN scores s ON s.run_id = c.run_id AND s.domain = c.domain"
+        " JOIN profiles p ON p.run_id = c.run_id AND p.domain = c.domain"
+        " WHERE c.crm_state = 'pending_sync'"
+        " ORDER BY c.domain, c.run_id DESC"
+    ).fetchall()
+
+
+def set_crm(
+    conn,
+    run_id: int,
+    domain: str,
+    crm_state: str,
+    note: str | None = None,
+    twenty_id: str | None = None,
+    action: str | None = None,
+    attempted: bool = False,
+) -> None:
+    conn.execute(
+        "UPDATE candidates SET crm_state = %s, crm_note = %s, twenty_id = %s,"
+        " crm_action = %s, crm_attempts = crm_attempts + %s,"
+        " crm_synced_at = CASE WHEN %s = 'sent' THEN now() ELSE crm_synced_at END"
+        " WHERE run_id = %s AND domain = %s",
+        (
+            crm_state,
+            (note or "")[:1000] or None,
+            twenty_id,
+            action,
+            1 if attempted else 0,
+            crm_state,
+            run_id,
+            domain,
+        ),
+    )
+
+
+def lock_sending(conn) -> bool:
+    """One sync at a time, so two can't race over the same pending companies."""
+    row = conn.execute("SELECT pg_try_advisory_lock(7001, 2) AS ok").fetchone()
+    return bool(row["ok"])
+
+
+def unlock_sending(conn) -> None:
+    conn.execute("SELECT pg_advisory_unlock(7001, 2)")

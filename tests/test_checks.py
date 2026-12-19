@@ -101,7 +101,7 @@ def test_price_range_shows_time_of_day_overrides():
 
 def test_twenty_healthy_without_key_warns(settings):
     result = check_twenty(settings, client(lambda req: httpx.Response(200)))
-    assert result.status == "warn" and "task 4" in result.detail
+    assert result.status == "warn" and "APIs & Webhooks" in result.detail
 
 
 def test_twenty_down_fails(settings):

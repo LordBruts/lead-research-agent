@@ -5,7 +5,7 @@ fast with a plain reason instead of halfway through a crawl. Each check returns
 CheckResults with one of three states:
 
 * ok   - ready
-* warn - works, but something is not set up yet (e.g. an API key you add in task 4)
+* warn - works, but something is not set up yet (e.g. an API key not added yet)
 * fail - the agent cannot run like this; the CLI exits non-zero
 
 Rules every check follows:
@@ -142,7 +142,9 @@ def check_twenty(settings: Settings, client: httpx.Client) -> CheckResult:
         return CheckResult("twenty", "fail", f"/healthz returned HTTP {health.status_code}")
     if not settings.twenty_api_key:
         return CheckResult(
-            "twenty", "warn", "server healthy; TWENTY_API_KEY not set yet (create it in task 4)"
+            "twenty",
+            "warn",
+            "server healthy; TWENTY_API_KEY not set yet (Twenty: Settings > APIs & Webhooks)",
         )
     resp = client.get(
         f"{settings.twenty_url}/rest/companies",
