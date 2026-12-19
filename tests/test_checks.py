@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 @pytest.fixture
 def settings(tmp_path, monkeypatch):
-    for key in ("OPENROUTER_API_KEY", "TWENTY_API_KEY", "SEARXNG_URL", "TWENTY_URL"):
+    for key in ("OPENROUTER_API_KEY", "TWENTY_API_KEY", "SEARXNG_URL", "TWENTY_URL", "LEAD_DB_URL"):
         monkeypatch.delenv(key, raising=False)
     shutil.copy(ROOT / "config.toml", tmp_path / "config.toml")
     return load_settings(tmp_path)

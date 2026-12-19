@@ -1,10 +1,15 @@
-"""Test-wide guard: no test may reach the real Twenty CRM.
+"""Test-wide guards.
 
-The project's .env holds a real TWENTY_API_KEY, and environment variables win over
-.env. So every test starts pointed at an address where nothing listens, with a fake
-key; a test that wants Twenty starts a FakeTwenty and points TWENTY_URL at it.
+1. No test may reach the real Twenty CRM. The project's .env holds a real
+   TWENTY_API_KEY, and environment variables win over .env. So every test starts pointed
+   at an address where nothing listens, with a fake key; a test that wants Twenty starts
+   a FakeTwenty and points TWENTY_URL at it.
+2. With LEAD_AGENT_NO_SKIPS=1 (set in CI) a skipped test fails the session. Locally the
+   database and browser tests skip when Postgres or Chromium is missing; in CI that
+   would turn a green tick into a lie, because those are the tests that matter most.
 """
 
+import os
 import uuid
 from pathlib import Path
 
@@ -16,6 +21,25 @@ from lead_agent import db
 from lead_agent.settings import load_settings
 
 ROOT = Path(__file__).resolve().parents[1]
+_skipped: list[str] = []
+
+
+def pytest_runtest_logreport(report):
+    if report.skipped:
+        _skipped.append(report.nodeid)
+
+
+def pytest_terminal_summary(terminalreporter):
+    if os.environ.get("LEAD_AGENT_NO_SKIPS") == "1" and _skipped:
+        terminalreporter.write_line(
+            f"LEAD_AGENT_NO_SKIPS=1, but {len(_skipped)} test(s) skipped: " + ", ".join(_skipped),
+            red=True,
+        )
+
+
+def pytest_sessionfinish(session):
+    if os.environ.get("LEAD_AGENT_NO_SKIPS") == "1" and _skipped and session.exitstatus == 0:
+        session.exitstatus = 1
 
 
 @pytest.fixture(autouse=True)

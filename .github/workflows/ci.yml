@@ -1,0 +1,59 @@
+# Lint and the full test suite on every push and pull request.
+#
+# The tests never touch the network: search, websites, OpenRouter and Twenty are all
+# local fakes (tests/fakesite.py, tests/faketwenty.py). Only Postgres is real, because
+# the pipeline's guarantees (one state per company, no duplicates, advisory locks) live
+# in SQL. Each test gets its own throwaway database inside this service.
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    services:
+      lead-db:
+        image: postgres:18.7-alpine # same as docker-compose.yml
+        env:
+          POSTGRES_USER: lead_agent
+          POSTGRES_DB: lead_agent
+          # A throwaway password for a database that lives only inside this CI job.
+          POSTGRES_PASSWORD: ci-only-not-a-secret
+        ports:
+          - 5434:5432
+        options: >-
+          --health-cmd "pg_isready -U lead_agent -d lead_agent"
+          --health-interval 5s --health-timeout 5s --health-retries 12
+    env:
+      LEAD_DB_URL: postgresql://lead_agent:ci-only-not-a-secret@127.0.0.1:5434/lead_agent
+      LEAD_AGENT_NO_SKIPS: "1" # a skipped test fails the run (see tests/conftest.py)
+      PIP_DISABLE_PIP_VERSION_CHECK: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Install
+        run: pip install -e ".[dev]"
+      - name: Install headless Chromium (for the JavaScript-page test)
+        run: python -m playwright install --with-deps --only-shell chromium
+      - name: Lint
+        run: |
+          ruff check .
+          ruff format --check .
+      - name: Test
+        run: pytest -rs

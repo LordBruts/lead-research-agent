@@ -291,7 +291,7 @@ class OpenRouter:
         return {
             "Authorization": f"Bearer {self._key}",
             "X-Title": "LeadResearchAgent",
-            "HTTP-Referer": "https://github.com/LordBruts",
+            "HTTP-Referer": "https://github.com/LordBruts/lead-research-agent",
         }
 
     def _backoff(self, attempt: int, retry_after: str | None) -> None:

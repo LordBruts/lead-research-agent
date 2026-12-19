@@ -4,7 +4,7 @@
 
 [agent]
 # Sent on every request to every website. Honest and contactable, as CLAUDE.md requires.
-user_agent = "LeadResearchAgent/0.1 (+https://github.com/LordBruts)"
+user_agent = "LeadResearchAgent/0.1 (+https://github.com/LordBruts/lead-research-agent)"
 # Seconds to wait for our own services (SearXNG, Twenty, OpenRouter) before giving up.
 http_timeout_s = 20
 

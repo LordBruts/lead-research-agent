@@ -83,7 +83,7 @@ def run(
         [], "--location", "-l", help="Place names to look for on sites, e.g. Manchester."
     ),
 ) -> None:
-    """Find, read, extract and score companies for a brief. Exits 1 unless the run is ok."""
+    """Find, read, score and send companies to Twenty for a brief. Exits 1 unless ok."""
     from .pipeline import run_pipeline  # imported here so `check` stays fast
 
     settings = load_settings()
