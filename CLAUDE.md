@@ -130,6 +130,15 @@ python3.13 -m venv .venv && .venv/bin/pip install -e ".[dev]"
 
 Record what broke and what fixed it, newest first, with the date.
 
+- **2026-12-19: a job-wide env var in CI reaches every test.** CI sets `LEAD_DB_URL` for the
+  whole job, and a test_checks test that parses its own password silently got CI's instead
+  (found by the task 5 review, before the first push). Fixtures that build settings must
+  clear every variable that overrides config. CI also sets `LEAD_AGENT_NO_SKIPS=1`, so a
+  missing Postgres or Chromium fails the run instead of skipping; first run: 190 passed.
+- **2026-12-19: Docker hangs on the development Mac can be the Mac pausing.** A `timeout 30`
+  took 15 minutes of wall time: the machine was suspending between steps. Check `date`
+  around a slow command before blaming the tool.
+
 - **2026-12-19: the task 4 review (Opus, medium) found 6 faults; lessons kept here.**
   - *Queue at the end, not only in the happy path.* Scored companies got a CRM state only
     when SEND ran, so a crash after scoring (or rows from before migration 006) left them
