@@ -2,19 +2,26 @@
 
 check      are all services ready (and private)?
 db init    create or upgrade the agent's database tables
-run        brief -> plan queries -> search -> read -> extract -> score -> send to Twenty
+run        brief -> plan queries -> search -> read -> extract -> score -> send to Twenty;
+           with --terms-file (and --places-file), every term in every place, a batch of
+           searches a run, carrying on where the last run stopped
+qualify    a spreadsheet of websites -> read -> score -> send; writes "<list> Scored.xlsx"
 score N    resume scoring for run N's pending_score companies (then send them)
 sync       send every pending_sync company to Twenty (after an outage)
 twenty setup   create the custom Company fields the agent writes (once)
 eval       compare models on the labelled eval set (made-up firms)
 runs       recent runs with their counts
 show N     every company in run N, with its state and profile
+export N   run N as Excel + CSV (leads best first, skipped sites, summary); a list
+           run as its Scored file again
 """
 
 from __future__ import annotations
 
+import math
 from collections.abc import Iterator
 from contextlib import contextmanager
+from pathlib import Path
 
 import httpx
 import typer
@@ -78,15 +85,43 @@ def run(
     query: list[str] = typer.Option(
         [], "--query", "-q", help="Search query (repeat for more). Default: the LLM writes them."
     ),
-    limit: int = typer.Option(None, help="Companies to read (default: run.max_candidates)."),
+    limit: int = typer.Option(
+        None,
+        min=1,
+        help="Companies to read (default: run.max_candidates; with --terms-file, all found).",
+    ),
     location: list[str] = typer.Option(
         [], "--location", "-l", help="Place names to look for on sites, e.g. Manchester."
     ),
+    terms_file: Path = typer.Option(
+        None, "--terms-file", help="Grid: search terms, one per line (# for comments)."
+    ),
+    places_file: Path = typer.Option(
+        None, "--places-file", help="Grid: places, one per line; each term is searched in each."
+    ),
+    language: str = typer.Option(
+        None, "--language", help="Search language, e.g. it or pl (default: search.language)."
+    ),
+    dry_run: bool = typer.Option(
+        False, "--dry-run", help="Grid: show the next run's searches and estimates. Spends nothing."
+    ),
 ) -> None:
-    """Find, read, score and send companies to Twenty for a brief. Exits 1 unless ok."""
+    """Find, read, score and send companies to Twenty for a brief. Exits 1 unless ok.
+
+    With --terms-file, a grid: every term (in every place of --places-file) is searched,
+    search.max_searches_per_run searches a run, and the same command again carries on."""
     from .pipeline import run_pipeline  # imported here so `check` stays fast
 
     settings = load_settings()
+    if terms_file is not None:
+        if query:
+            typer.echo("use --query or --terms-file, not both", err=True)
+            raise typer.Exit(code=2)
+        _run_grid(settings, brief, terms_file, places_file, language, limit, location, dry_run)
+        return
+    if places_file is not None or dry_run:
+        typer.echo("--places-file and --dry-run go with --terms-file", err=True)
+        raise typer.Exit(code=2)
     try:
         report = run_pipeline(
             settings,
@@ -95,9 +130,35 @@ def run(
             limit or settings.config.run.max_candidates,
             location,
             echo=typer.echo,
+            language=language,
         )
     except Exception as exc:  # noqa: BLE001 - e.g. database unreachable before the run starts
         raise _fail(settings, "run could not start or finish", exc) from None
+    _print_report(report)
+    raise typer.Exit(code=0 if report.status == "ok" else 1)
+
+
+def _run_grid(settings, brief, terms_file, places_file, language, limit, location, dry_run):
+    from .grid import GridError, read_grid
+    from .pipeline import StageFailure, plan_grid, run_grid
+
+    try:
+        grid = read_grid(terms_file, places_file, language or settings.config.search.language)
+    except GridError as exc:
+        raise _fail(settings, "grid", exc) from None
+    if dry_run:
+        try:
+            plan = plan_grid(settings, brief, grid)
+        except Exception as exc:  # noqa: BLE001 - e.g. database unreachable
+            raise _fail(settings, "dry run", exc) from None
+        _print_grid_plan(settings, grid, plan, limit)
+        return
+    try:
+        report = run_grid(settings, brief, grid, limit, location, echo=typer.echo)
+    except StageFailure as exc:
+        raise _fail(settings, "grid", exc) from None
+    except Exception as exc:  # noqa: BLE001
+        raise _fail(settings, "grid run could not start or finish", exc) from None
     _print_report(report)
     raise typer.Exit(code=0 if report.status == "ok" else 1)
 
@@ -249,6 +310,237 @@ def show(run_id: int) -> None:
         typer.echo(f"\n{len(errors)} run error(s)/warning(s):")
         for e in errors:
             typer.echo(f"  {e['stage']:<8} {e['domain'] or '':<28} {e['message'][:140]}")
+
+
+@app.command()
+def export(
+    run_id: int,
+    out: Path = typer.Option(
+        None,
+        "--out",
+        help="Where to write the .xlsx (default: .tmp/exports/run-N.xlsx, or for a list run"
+        " .tmp/exports/<list> Scored.xlsx).",
+    ),
+) -> None:
+    """Write a run to Excel: a search run as leads, skipped sites and a summary (plus a
+    CSV of the leads); a list run as the user's list with the results added."""
+    from .export import ExportError, default_out, export_run
+
+    settings = load_settings()
+    with _open_db(settings) as conn:
+        try:
+            target = _xlsx(out) or default_out(conn, settings.root, run_id)
+            result = export_run(conn, run_id, target)
+        except ExportError as exc:
+            raise _fail(settings, "export", exc) from None
+    _echo_export(result)
+
+
+def _xlsx(path: Path | None) -> Path | None:
+    if path is not None and path.suffix.lower() != ".xlsx":
+        return path.with_suffix(".xlsx")
+    return path
+
+
+def _echo_export(result) -> None:
+    if result.rows is not None:
+        typer.echo(
+            f"wrote {result.xlsx}\n  {result.rows} rows: {result.leads} with a fit score,"
+            f" {result.skipped} without (the Status column says why)"
+        )
+    else:
+        typer.echo(
+            f"wrote {result.xlsx} ({result.leads} leads, {result.skipped} skipped)"
+            f"\n  and {result.csv.name} (the Leads sheet)"
+        )
+
+
+@app.command()
+def qualify(
+    brief: str = typer.Argument(..., help='The kind of company wanted, e.g. "Commercial printers"'),
+    list_file: Path = typer.Option(..., "--list", help="The .xlsx, .xlsm or .csv lead list."),
+    website_column: str = typer.Option(
+        "Website", "--website-column", help="The column with each company's website."
+    ),
+    sheet: str = typer.Option(None, "--sheet", help="The Excel sheet (default: the first)."),
+    limit: int = typer.Option(
+        None, "--limit", min=1, help="Read only the first N different websites."
+    ),
+    dry_run: bool = typer.Option(
+        False, "--dry-run", help="Count the sites and estimate cost and time. Reads nothing."
+    ),
+    out: Path = typer.Option(
+        None, "--out", help="Where to write the Scored file (default: .tmp/exports/)."
+    ),
+) -> None:
+    """Read and score every website in a lead list against a brief, send good fits to
+    Twenty, and write "<list> Scored.xlsx": the list with Fit score, Fit band, Reason,
+    Services, Staff and Status added. Only the Website column is read; the file is never
+    changed. Running the same command again continues where it stopped. Exits 1 unless ok."""
+    from .export import ExportError, export_run, scored_path
+    from .lists import ListError, read_list
+    from .pipeline import StageFailure, plan_list, qualify_list
+
+    settings = load_settings()
+    try:
+        listing = read_list(list_file, sheet, website_column)
+    except ListError as exc:
+        raise _fail(settings, "list", exc) from None
+    if dry_run:
+        try:
+            plan = plan_list(settings, brief, listing, limit)
+        except Exception as exc:  # noqa: BLE001 - e.g. database unreachable
+            raise _fail(settings, "dry run", exc) from None
+        _print_plan(settings, listing, plan)
+        return
+    try:
+        report = qualify_list(settings, brief, listing, limit, echo=typer.echo)
+    except StageFailure as exc:
+        raise _fail(settings, "qualify", exc) from None
+    except Exception as exc:  # noqa: BLE001
+        raise _fail(settings, "qualify could not start or finish", exc) from None
+    _print_report(report)
+    with _open_db(settings) as conn:
+        try:
+            result = export_run(
+                conn, report.run_id, _xlsx(out) or scored_path(settings.root, listing.name)
+            )
+        except ExportError as exc:
+            raise _fail(settings, "export", exc) from None
+    _echo_export(result)
+    raise typer.Exit(code=0 if report.status == "ok" else 1)
+
+
+def _print_plan(settings: Settings, listing, plan) -> None:
+    c, skip, n = plan.counts, plan.skipped, plan.to_read
+    typer.echo("dry run: nothing read, nothing spent\n")
+    where = f'sheet "{listing.sheet}", ' if listing.sheet else ""
+    typer.echo(f'list: {listing.path}\n  {where}column "{listing.column}"')
+    typer.echo(
+        f"  {c['rows']:,} rows: {c['with_website']:,} with a website, {c['no_website']:,} blank,"
+        f" {c['email_not_website']:,} emails, {c['not_a_web_address']:,} not web addresses"
+    )
+    typer.echo(
+        f"  {c['different_websites']:,} different websites (rows sharing one get the same result)"
+    )
+    typer.echo(
+        f"  skipped: {skip['blocklisted']:,} directory or social sites,"
+        f" {skip['already_known']:,} already judged for this brief (results reused),"
+        f" {skip['over_limit']:,} over --limit"
+    )
+    if plan.continues_run:
+        typer.echo(f"\nthis continues run {plan.continues_run}: {n:,} site(s) left to do")
+    else:
+        typer.echo(f"\nto read and score: {n:,} sites")
+    if not n:
+        return
+    seconds = n * (plan.read_s + (plan.score_s or 0))
+    if plan.usd_per_company is None:
+        typer.echo("\nno scoring cost recorded yet, so no cost estimate")
+        typer.echo(f"  time  reading alone about {_duration(n * plan.read_s)}")
+        return
+    each = plan.usd_per_company
+    typer.echo(f"\nestimate, from the {plan.companies_scored:,} companies scored so far:")
+    typer.echo(f"  cost  about ${n * each:,.2f} (${each:.5f} a company)")
+    typer.echo(
+        f"  time  about {_duration(seconds)} (reading ~{plan.read_s:.1f} s"
+        f" and scoring ~{plan.score_s or 0:.1f} s a site)"
+    )
+    _print_limits(settings, plan, n, "this list needs more", goes=True)
+
+
+def _print_limits(settings: Settings, plan, n: int, needs_more: str, goes: bool) -> None:
+    """The spending limits against `n` companies at the plan's cost a company."""
+    cfg, each = settings.config.scoring, plan.usd_per_company
+    per_run = max(1, int(cfg.max_spend_usd_per_run / each))
+    room = max(0.0, cfg.total_spend_alert_usd - plan.spent_usd)
+    typer.echo("\nyour spending limits (config.toml, [scoring]):")
+    times = math.ceil(n / per_run)
+    runs_needed = f": about {times} goes of the same command" if goes and times > 1 else ""
+    typer.echo(
+        f"  ${cfg.max_spend_usd_per_run:.2f} a run, about {per_run:,} companies{runs_needed}"
+    )
+    typer.echo(
+        f"  ${cfg.total_spend_alert_usd:.2f} in total, ${plan.spent_usd:.4f} recorded so far:"
+        f" room for about {int(room / each):,} more companies"
+    )
+    if n * each > room:
+        typer.echo(
+            f"  {needs_more}: scoring stops at that limit, and only you raise total_spend_alert_usd"
+        )
+    elif not goes and n > per_run:
+        typer.echo(
+            "  a run this size may reach the per-run limit: reading stops there, and the next"
+            " run makes those searches again (or lower search.max_searches_per_run)"
+        )
+
+
+def _print_grid_plan(settings: Settings, grid, plan, limit: int | None) -> None:
+    typer.echo("dry run: nothing searched, read or spent\n")
+    places = f" x {len(grid.places):,} places ({grid.places_file.name})" if grid.places else ""
+    typer.echo(
+        f"grid: {len(grid.terms):,} terms ({grid.terms_file.name}){places}"
+        f" = {plan.searches:,} searches, language {grid.language}"
+    )
+    if plan.remembered_days:
+        typer.echo(f"  done for this brief in the last {plan.remembered_days} days: {plan.done:,}")
+        if plan.given_up:
+            typer.echo(
+                f"  of those, {plan.given_up:,} given up: they got nothing back"
+                f" {db.GRID_TRIES} times while other searches worked"
+            )
+    else:
+        typer.echo(
+            "  run.known_for_days is 0: searches aren't remembered, so runs start at the top"
+        )
+    if not plan.batch:
+        typer.echo("\nnothing left to search: every search in this grid is done")
+        return
+    first, last = plan.batch[0], plan.batch[-1]
+    typer.echo(
+        f"\nnext run: {len(plan.batch):,} searches, {first!r}"
+        + (f" ... {last!r}" if len(plan.batch) > 1 else "")
+    )
+    delay = settings.config.search.delay_between_requests_s
+    typer.echo(
+        f"  up to {plan.requests:,} requests to SearXNG, {delay:g} s apart:"
+        f" at least {_duration(plan.requests * delay)} of searching"
+    )
+    if plan.left_after:
+        typer.echo(
+            f"  then {plan.left_after:,} left: about"
+            f" {math.ceil(plan.left_after / len(plan.batch)):,} more runs of the same command"
+        )
+    if plan.sites_per_search is None:
+        typer.echo("\nno search history yet: the number of companies is unknown until it runs")
+        return
+    sites = round(len(plan.batch) * plan.sites_per_search)
+    if limit:
+        sites = min(sites, limit)
+    typer.echo(
+        f"\nestimate: up to about {sites:,} different websites"
+        f" ({plan.sites_per_search:.1f} a search in {plan.yield_from});"
+        " fewer as the grid repeats itself, and sites judged before are skipped"
+    )
+    if plan.usd_per_company is None:
+        typer.echo(
+            f"  reading them: about {_duration(sites * plan.read_s)}; no scoring cost recorded yet"
+        )
+        return
+    seconds = sites * (plan.read_s + (plan.score_s or 0))
+    typer.echo(
+        f"  cost  about ${sites * plan.usd_per_company:,.2f}"
+        f" (${plan.usd_per_company:.5f} a company, from {plan.companies_scored:,} scored)"
+    )
+    typer.echo(f"  time  about {_duration(seconds)} after searching")
+    _print_limits(settings, plan, sites, "a run this size needs more", goes=False)
+
+
+def _duration(seconds: float) -> str:
+    minutes = round(seconds / 60)
+    if minutes < 60:
+        return f"{max(1, minutes)} min"
+    return f"{minutes // 60} h {minutes % 60:02d} min"
 
 
 @app.command("sync")

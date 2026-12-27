@@ -52,7 +52,9 @@ class FakeSite:
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self):  # noqa: N802 - http.server API
                 site.requested.append(self.path)
-                self._answer(site.route_for(self.path))
+                route = site.route_for(self.path)
+                # A route may be a function of the request path: a fake search API.
+                self._answer(route(self.path) if callable(route) else route)
 
             def do_POST(self):  # noqa: N802 - http.server API
                 length = int(self.headers.get("Content-Length") or 0)

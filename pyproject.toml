@@ -16,6 +16,8 @@ authors = [{ name = "LordBruts" }]
 # Licences (checked 2026-12-18): Scrapy BSD-3, scrapy-playwright BSD-3, Playwright
 # Apache-2.0, extruct BSD-3, trafilatura Apache-2.0, pydantic MIT, httpx BSD-3,
 # Typer MIT, psycopg LGPL-3.0, tldextract BSD-3, python-dotenv BSD-3.
+# Added 2026-12-27 with the user's OK: openpyxl MIT (and its helper et-xmlfile MIT),
+# for Excel exports and for reading lead lists in `qualify`.
 dependencies = [
     "scrapy==2.20.0",
     "scrapy-playwright==0.0.48",
@@ -28,6 +30,7 @@ dependencies = [
     "psycopg[binary]==3.3.10",
     "tldextract==5.4.0",
     "python-dotenv==1.2.4",
+    "openpyxl==3.1.5",
 ]
 
 [project.optional-dependencies]

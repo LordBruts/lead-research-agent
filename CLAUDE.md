@@ -94,6 +94,12 @@ python3.13 -m venv .venv && .venv/bin/pip install -e ".[dev]"
 .venv/bin/lead-agent check            # check every service before a run
 .venv/bin/lead-agent run "BRIEF"      # full run; the LLM plans the queries unless -q is given
 .venv/bin/lead-agent score RUN_ID     # finish scoring a run's pending_score companies
+.venv/bin/lead-agent qualify "BRIEF" --list FILE [--dry-run]   # score a lead list; writes
+                                      # .tmp/exports/<list> Scored.xlsx, never edits FILE
+.venv/bin/lead-agent run "BRIEF" --terms-file T --places-file P --language it [--dry-run]
+                                      # search grid: next 60 searches a run, rerun carries on
+.venv/bin/lead-agent export RUN_ID    # a run to .tmp/exports as .xlsx (+ .csv for search runs)
+.venv/bin/lead-agent db init          # apply new sql/ migrations (there is no `migrate`)
 .venv/bin/lead-agent twenty setup     # once: create the 7 custom Company fields (never edits one)
 .venv/bin/lead-agent sync             # send every pending_sync company (after a Twenty outage)
 .venv/bin/lead-agent eval --labels    # show the eval labels (free); without --labels it spends
@@ -129,6 +135,38 @@ python3.13 -m venv .venv && .venv/bin/pip install -e ".[dev]"
 ## Learnings
 
 Record what broke and what fixed it, newest first, with the date.
+
+- **2026-12-27: list mode, grid mode and export; the medium review found 9 faults.**
+  - *A silent engine fails a search only if every engine that gave results earlier in
+    the same call was silent on it too.* Before, one engine blocked for good (Google's
+    CAPTCHA) made every quiet search look failed. Failed searches retry, but at most `db.GRID_TRIES` (3) times while other
+    searches worked; then they are given up, and the dry run says how many.
+  - *A reader crash must not lose its batch.* Sites in a batch the reader stopped on go
+    back as `not_reached` for the rerun, at most `READER_TRIES` (2) times, then
+    `crawl_error`. Before, they became `crawl_error` at once, though the site itself may be fine.
+  - *Time and cost per company, not per LLM call.* An invalid reply means a second score
+    call for the same company.
+    Zero recorded cost means "no estimate", not "free": dividing by it crashed.
+  - *Never trust a sheet's stored size.* Some tools write a wrong `<dimension>`, and
+    openpyxl's read-only mode then hides rows; `ws.reset_dimensions()` fixes it.
+  - *Guard the header too.* A list whose header starts with `=` became a formula in the
+    Scored file; every cell, header included, goes through the formula guard.
+- **2026-12-27: trial roots share the real `.env`.** `.tmp/printing-test/.env` is a link
+  to the main `.env`, whose `TWENTY_*` settings point at the real CRM (port 3030). A trial
+  must set `TWENTY_URL` to the test CRM and `TWENTY_API_KEY` to `FakeTwenty.KEY`, and
+  refuse if the URL has `:3030`. A 401 from Twenty in a trial means the real key went to
+  the test CRM.
+- **2026-12-27: Scrapy 2.20 renamed its download errors, and dead sites read as robots.**
+  In the Poland trial all 9 `robots_disallowed` skips were sites that don't resolve or time
+  out. `crawl_worker.NETWORK_REASONS` knew only Twisted's names (`DNSLookupError`), and
+  Scrapy now raises `CannotResolveHostError`, `DownloadTimeoutError` and others, so the
+  lookup missed. Both sets are listed now, and test_crawl builds its cases from
+  `scrapy.exceptions` itself, so a future rename fails a test. After a Scrapy upgrade,
+  check what a dead address and a slow site are labelled.
+- **2026-12-27: no `psql` on the Mac.** Query with the project's psycopg via
+  `load_settings()`, and back up with
+  `docker exec lead-agent-lead-db-1 pg_dump -Fc ...` before applying a migration to the
+  real database. Migrations are applied by `lead-agent db init`.
 
 - **2026-12-19: a job-wide env var in CI reaches every test.** CI sets `LEAD_DB_URL` for the
   whole job, and a test_checks test that parses its own password silently got CI's instead

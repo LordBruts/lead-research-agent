@@ -87,6 +87,10 @@ pages_per_query = 2
 # Pause between SearXNG requests, to stay gentle on the upstream search engines.
 delay_between_requests_s = 1.0
 language = "en"
+# Grid mode (`run --terms-file ... --places-file ...`): every term is searched in every
+# place, this many searches a run. Running the same command again carries on with the
+# searches not done yet (a search counts as done for run.known_for_days days).
+max_searches_per_run = 60
 
 [crawl]
 # Politeness. One request at a time per site, with a delay that AutoThrottle can only

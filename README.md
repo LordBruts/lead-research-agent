@@ -102,6 +102,50 @@ Settings live in [config.toml](config.toml): models, spending caps, crawl polite
 the score needed to reach the CRM, and a blocklist of directories and job boards that
 rank for service searches but aren't companies.
 
+### Score a lead list you already have
+
+```bash
+.venv/bin/lead-agent qualify "Print shops and print-on-demand firms" --list leads.xlsx --dry-run
+.venv/bin/lead-agent qualify "Print shops and print-on-demand firms" --list leads.xlsx
+```
+
+`qualify` reads every website in an `.xlsx`, `.xlsm` or `.csv` list (the `Website` column,
+or `--website-column`; `--sheet` picks the sheet) and scores it against the brief. It
+writes `.tmp/exports/<list> Scored.xlsx` (or `--out`): your list, in its order, with
+**Fit score**, **Fit band**, **Reason**, **Services**, **Staff** and **Status** added.
+Status says why a row has no score (no website, site blocked, robots, over the limit).
+Your file is never changed. Good fits still go to Twenty.
+
+`--dry-run` counts the sites and estimates cost and time without reading any. `--limit N`
+reads only the first N different websites. Sites are read in rounds of 200. If a spending
+cap stops the run, run the same command again: it carries on where it stopped and skips
+sites already judged in the last 30 days.
+
+### Search every term in every place (a search grid)
+
+```bash
+.venv/bin/lead-agent run "Print shops" --terms-file terms.txt --places-file places.txt --language it --dry-run
+.venv/bin/lead-agent run "Print shops" --terms-file terms.txt --places-file places.txt --language it
+```
+
+Each term (one per line, `#` for comments) is searched in each place. A run makes the next
+60 searches not done yet (`search.max_searches_per_run`) and reads every new company they
+find; run the same command again to carry on. Done searches are remembered per brief and
+language for 30 days. A search that gets nothing back three times while other searches
+worked is given up, and a run stops searching after three searches in a row get nothing
+back (an engine blocking it, SearXNG down). `--dry-run` shows the next searches, how many
+are left and given up, and the estimated sites, cost and time.
+
+### Export a run to Excel
+
+```bash
+.venv/bin/lead-agent export 12        # .tmp/exports/run-12.xlsx, or --out PATH
+```
+
+A search or grid run becomes three sheets (leads, skipped sites and a summary) plus a CSV
+of the leads; a list run becomes the Scored copy of the list. Cell text that starts like a
+formula (`=`, `+`, `-`, `@`) is kept as text, so a website can't put a formula in your sheet.
+
 ## Cost
 
 Measured from real runs with the default model, `deepseek/deepseek-v4.1-flash-1214`:

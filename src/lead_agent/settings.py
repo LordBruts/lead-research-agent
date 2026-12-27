@@ -111,6 +111,8 @@ class SearchConfig(_Strict):
     pages_per_query: int = Field(ge=1, le=5)
     delay_between_requests_s: float = Field(ge=0, le=30)
     language: str
+    # Grid mode: searches (term x place) one run makes; the next run carries on.
+    max_searches_per_run: int = Field(default=60, ge=1, le=1000)
 
 
 class FollowLinksConfig(_Strict):

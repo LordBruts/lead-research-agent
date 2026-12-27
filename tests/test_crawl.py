@@ -286,3 +286,59 @@ def test_browser_obeys_robots_for_requests_the_page_makes(tmp_path):
     assert home["fetched_with"] == "playwright" and "B2B marketing agency" in home["text"]
     assert "/app.js" in site.requested  # the page's own script was allowed
     assert "/api/private" not in site.requested  # robots.txt honoured inside the browser
+
+
+@pytest.mark.parametrize(
+    ("error", "reason"),
+    [
+        ("CannotResolveHostError", "dns_error"),
+        ("DownloadTimeoutError", "timeout"),
+        ("DownloadConnectionRefusedError", "connection_error"),
+        ("DownloadFailedError", "connection_error"),
+        ("ResponseDataLossError", "connection_error"),
+    ],
+)
+def test_a_dead_site_is_labelled_unreachable_not_robots(error, reason):
+    """Scrapy 2.20 raises its own download errors (scrapy.exceptions), not Twisted's.
+    A site whose robots.txt can't be fetched because the address doesn't resolve or
+    times out is still kept out, but its reason must say what happened: in the Poland
+    trial (2026-12-27) 9 dead sites read "the site asks robots to stay out".
+    The classes are taken from Scrapy itself, so a rename there fails this test."""
+    import scrapy.exceptions
+    from scrapy import Request
+    from twisted.python.failure import Failure
+
+    from lead_agent.crawl_worker import SiteSpider
+
+    exc_class = getattr(scrapy.exceptions, error)  # AttributeError if Scrapy renamed it
+    home = "https://gone.example/"
+    spider = SiteSpider([{"domain": "gone.example", "home_url": home}], {})
+
+    # The homepage itself fails with the network error.
+    got, _ = spider._classify(Failure(exc_class("boom")), Request(home))
+    assert got == reason
+
+    # robots.txt failed with it first, so Scrapy refuses the homepage "by robots.txt".
+    spider.robots_unavailable["gone.example"] = exc_class.__name__
+    robots = Failure(scrapy.exceptions.IgnoreRequest("Forbidden by robots.txt"))
+    got, detail = spider._classify(robots, Request(home))
+    assert (got, detail) == (reason, f"site unreachable ({error})")
+
+
+def test_robots_txt_that_really_disallows_is_still_robots():
+    """The other side of the test above: a real robots.txt refusal keeps its reason."""
+    import scrapy.exceptions
+    from scrapy import Request
+    from twisted.python.failure import Failure
+
+    from lead_agent.crawl_worker import SiteSpider
+
+    home = "https://private.example/"
+    spider = SiteSpider([{"domain": "private.example", "home_url": home}], {})
+    robots = Failure(scrapy.exceptions.IgnoreRequest("Forbidden by robots.txt"))
+    assert spider._classify(robots, Request(home)) == (
+        "robots_disallowed",
+        "robots.txt disallows this page",
+    )
+    spider.robots_unavailable["private.example"] = "HTTP 503"
+    assert spider._classify(robots, Request(home))[0] == "robots_disallowed"

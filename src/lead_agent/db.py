@@ -8,7 +8,9 @@ happened up to that point.
 from __future__ import annotations
 
 import json
+from collections import Counter
 from collections.abc import Iterable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +18,7 @@ import psycopg
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
+from .grid import query_key
 from .settings import Settings
 
 
@@ -48,12 +51,28 @@ def migrate(conn: psycopg.Connection, sql_dir: Path) -> list[str]:
 # ---------------------------------------------------------------- runs
 
 
-def create_run(conn: psycopg.Connection, brief: str, queries: list[str], config: dict) -> int:
+def create_run(
+    conn: psycopg.Connection,
+    brief: str,
+    queries: list[str],
+    config: dict,
+    mode: str = "search",
+    source: dict | None = None,
+) -> int:
     row = conn.execute(
-        "INSERT INTO runs (brief, queries, config) VALUES (%s, %s, %s) RETURNING id",
-        (brief, Jsonb(queries), Jsonb(config)),
+        "INSERT INTO runs (brief, queries, config, mode, source) VALUES (%s, %s, %s, %s, %s)"
+        " RETURNING id",
+        (brief, Jsonb(queries), Jsonb(config), mode, Jsonb(source) if source else None),
     ).fetchone()
     return row["id"]
+
+
+def reopen_run(conn: psycopg.Connection, run_id: int) -> None:
+    """A list run being continued is running again until it finishes."""
+    conn.execute(
+        "UPDATE runs SET status = 'running', error = NULL, finished_at = NULL WHERE id = %s",
+        (run_id,),
+    )
 
 
 def finish_run(
@@ -139,6 +158,228 @@ def set_state(
             domain,
         ),
     )
+
+
+# ---------------------------------------------------------------- list mode
+
+# A list run with any of these still has work a rerun of the same command would do.
+UNFINISHED_SQL = (
+    "c.state IN ('found', 'read', 'extracted', 'pending_score')"
+    " OR c.skip_reason IN ('not_reached', 'pipeline_error')"
+)
+
+
+def add_list_candidates(conn: psycopg.Connection, run_id: int, rows: list[dict]) -> None:
+    """Register a list's sites in one transaction: thousands of rows, one commit.
+
+    Each row: domain, home_url, source_url, list_row, state, skip_reason, skip_detail.
+    """
+    with conn.transaction(), conn.cursor() as cur:
+        cur.executemany(
+            "INSERT INTO sites (domain, home_url, first_seen_run_id, last_seen_run_id)"
+            " VALUES (%(domain)s, %(home_url)s, %(run_id)s, %(run_id)s)"
+            " ON CONFLICT (domain) DO UPDATE SET last_seen_run_id = EXCLUDED.last_seen_run_id,"
+            "   updated_at = now()",
+            [{**r, "run_id": run_id} for r in rows],
+        )
+        cur.executemany(
+            "INSERT INTO candidates"
+            " (run_id, domain, source_url, list_row, state, skip_reason, skip_detail)"
+            " VALUES (%(run_id)s, %(domain)s, %(source_url)s, %(list_row)s, %(state)s,"
+            "         %(skip_reason)s, %(skip_detail)s)",
+            [{**r, "run_id": run_id} for r in rows],
+        )
+
+
+def latest_list_run(conn: psycopg.Connection, brief: str, key: str) -> dict | None:
+    """The newest list run of this brief over this list (file, sheet, column, limit),
+    with `unfinished`: whether it still has work that running it again would do."""
+    return conn.execute(
+        "SELECT r.id, r.status, EXISTS (SELECT 1 FROM candidates c WHERE c.run_id = r.id"
+        f"   AND ({UNFINISHED_SQL})) AS unfinished"
+        " FROM runs r WHERE r.mode = 'list' AND r.source->>'key' = %s"
+        "   AND brief_key(r.brief) = brief_key(%s)"
+        " ORDER BY r.id DESC LIMIT 1",
+        (key, brief),
+    ).fetchone()
+
+
+def remaining(conn: psycopg.Connection, run_id: int) -> int:
+    """Sites of a list run that running it again would still work on."""
+    return conn.execute(
+        f"SELECT count(*) AS n FROM candidates c WHERE c.run_id = %s AND ({UNFINISHED_SQL})",
+        (run_id,),
+    ).fetchone()["n"]
+
+
+def requeue_unread(conn: psycopg.Connection, run_id: int) -> int:
+    """Set a continued run's not_reached and pipeline_error sites back to found, with
+    any half-read pages dropped, so they are read afresh. Returns how many."""
+    with conn.transaction():
+        args = (run_id, run_id)
+        stuck = (
+            "domain IN (SELECT domain FROM candidates WHERE run_id = %s"
+            " AND skip_reason IN ('not_reached', 'pipeline_error'))"
+        )
+        conn.execute(f"DELETE FROM pages WHERE run_id = %s AND {stuck}", args)
+        conn.execute(f"DELETE FROM profiles WHERE run_id = %s AND {stuck}", args)
+        rows = conn.execute(
+            "UPDATE candidates SET state = 'found', skip_reason = NULL, skip_detail = NULL,"
+            " note = NULL, updated_at = now()"
+            " WHERE run_id = %s AND skip_reason IN ('not_reached', 'pipeline_error')"
+            " RETURNING domain",
+            (run_id,),
+        ).fetchall()
+    return len(rows)
+
+
+QUALIFY_AGAIN = "run the same qualify command again to continue"
+
+
+def park_unread(conn: psycopg.Connection, run_id: int, why: str, again: str = QUALIFY_AGAIN) -> int:
+    """A list or grid run stopping early: its unread sites become skipped / not_reached."""
+    detail = f"not read: {why}"[:900] + f"; {again}"
+    rows = conn.execute(
+        "UPDATE candidates SET state = 'skipped', skip_reason = 'not_reached',"
+        " skip_detail = %s, updated_at = now()"
+        " WHERE run_id = %s AND state = 'found' RETURNING domain",
+        (detail, run_id),
+    ).fetchall()
+    return len(rows)
+
+
+# run_errors messages that start so mark the reader stopping (crash or time limit) on a
+# batch with this site in it; candidates' skip_detail starts so while it waits to be read.
+READER_STOPPED = "reader stopped"
+READ_AGAIN = "not read: the reader stopped before finishing this site's batch"
+
+
+def reader_stops(conn: psycopg.Connection, domain: str, days: int = 30) -> int:
+    """Times the reader stopped with `domain` in its batch in the last `days` days, by
+    any run: a site that keeps stopping it is given up on, not tried for ever."""
+    return conn.execute(
+        "SELECT count(*) AS n FROM run_errors WHERE stage = 'crawl' AND domain = %s"
+        "   AND message LIKE %s AND created_at > now() - make_interval(days => %s)",
+        (domain, READER_STOPPED + ":%", days),
+    ).fetchone()["n"]
+
+
+def read_again(conn: psycopg.Connection, run_id: int) -> int:
+    """Sites of this run waiting to be read again because the reader stopped."""
+    return conn.execute(
+        "SELECT count(*) AS n FROM candidates WHERE run_id = %s"
+        "   AND skip_reason = 'not_reached' AND skip_detail LIKE %s",
+        (run_id, READ_AGAIN + "%"),
+    ).fetchone()["n"]
+
+
+def next_to_read(conn: psycopg.Connection, run_id: int, n: int) -> list[dict]:
+    """The next `n` unread sites of a list run, in the list's own row order (a grid
+    run's sites have no row: by domain)."""
+    return conn.execute(
+        "SELECT c.domain, s.home_url FROM candidates c JOIN sites s USING (domain)"
+        " WHERE c.run_id = %s AND c.state = 'found' ORDER BY c.list_row, c.domain LIMIT %s",
+        (run_id, n),
+    ).fetchall()
+
+
+def scoring_history(conn: psycopg.Connection) -> dict:
+    """What scoring has cost and taken so far, for the dry runs' estimates. Times are
+    per company: a company retried after a bad reply took all its calls' time."""
+    return conn.execute(
+        "SELECT count(*) AS companies, coalesce(sum(usd), 0)::float AS usd,"
+        "       (percentile_cont(0.5) WITHIN GROUP (ORDER BY ms))::float AS median_ms,"
+        "       avg(ms)::float AS mean_ms"
+        " FROM (SELECT sum(cost_usd) AS usd, sum(latency_ms) AS ms FROM llm_calls"
+        "       WHERE purpose = 'score' AND run_id IS NOT NULL"
+        "       GROUP BY run_id, domain) per_company"
+    ).fetchone()
+
+
+# ---------------------------------------------------------------- grid runs
+
+
+# A search that got nothing back this many times, in runs where other searches did
+# get results, is given up on: the query itself is the trouble, not the engines.
+GRID_TRIES = 3
+
+
+@dataclass
+class GridDone:
+    done: set[str]  # grid.query_key values the next run skips (given_up included)
+    given_up: set[str]  # of those, the ones that got nothing back GRID_TRIES times
+
+
+def grid_done(conn: psycopg.Connection, brief: str, language: str, days: int) -> GridDone:
+    """Grid searches done for this brief (brief_key) in this language within the last
+    `days` days. Done = the engines answered (hits or no_results) and every site the
+    search found was read; or the search got nothing back GRID_TRIES times in runs
+    whose other searches got results, so the engines were working and a further try
+    would only stall the grid. Runs where every search got nothing back (engines
+    blocking us) don't count towards that. With days 0 nothing is remembered, as with
+    known_domains: each grid run starts from the top."""
+    if days <= 0:
+        return GridDone(set(), set())
+    rows = conn.execute(
+        "SELECT g.query, g.outcome, g.hits,"
+        "   EXISTS (SELECT 1 FROM grid_searches o"
+        "           WHERE o.run_id = g.run_id AND o.hits > 0) AS engines_worked"
+        " FROM grid_searches g JOIN runs r ON r.id = g.run_id"
+        " WHERE brief_key(r.brief) = brief_key(%s) AND g.language = %s"
+        "   AND g.searched_at > now() - make_interval(days => %s)",
+        (brief, language, days),
+    ).fetchall()
+    answered, tries = set(), Counter()
+    for r in rows:
+        key = query_key(r["query"])
+        if r["outcome"] in ("hits", "no_results"):
+            answered.add(key)
+        elif r["hits"] == 0 and r["engines_worked"]:
+            tries[key] += 1
+    given_up = {key for key, n in tries.items() if n >= GRID_TRIES} - answered
+    return GridDone(answered | given_up, given_up)
+
+
+def add_grid_searches(
+    conn: psycopg.Connection, run_id: int, language: str, rows: list[dict]
+) -> None:
+    """One row per search a grid run made: query, outcome, hits, detail."""
+    with conn.cursor() as cur:
+        cur.executemany(
+            "INSERT INTO grid_searches (run_id, query, language, outcome, hits, detail)"
+            " VALUES (%(run_id)s, %(query)s, %(language)s, %(outcome)s, %(hits)s, %(detail)s)",
+            [{**r, "run_id": run_id, "language": language} for r in rows],
+        )
+
+
+def lock_grid(conn, brief: str, language: str) -> bool:
+    """One grid run per brief and language at a time, or two would make the same
+    searches. Held until the connection closes; a classid of its own (7002)."""
+    row = conn.execute(
+        "SELECT pg_try_advisory_lock(7002, hashtext(brief_key(%s) || '|' || %s)) AS got",
+        (brief, language),
+    ).fetchone()
+    return bool(row["got"])
+
+
+def search_yield(conn: psycopg.Connection, mode: str | None = None) -> dict:
+    """Different websites found per search, run by run (so overlap between one run's
+    searches is counted once): {"runs": n, "per_search": mean or None}. For the grid
+    dry run's estimate; `mode` limits it to runs of that mode. Searches counts every
+    search made, the empty ones too: a grid run's grid_searches rows (a stopped run made
+    fewer than it planned), another run's queries."""
+    return conn.execute(
+        "SELECT count(*) AS runs, avg(sites::float / searches) AS per_search FROM ("
+        "  SELECT r.id, count(DISTINCT sr.domain) AS sites,"
+        "         CASE WHEN r.mode = 'grid'"
+        "              THEN (SELECT count(*) FROM grid_searches g WHERE g.run_id = r.id)"
+        "              ELSE jsonb_array_length(r.queries) END AS searches"
+        "  FROM search_results sr JOIN runs r ON r.id = sr.run_id"
+        "  WHERE sr.domain IS NOT NULL AND (%s::text IS NULL OR r.mode = %s::text)"
+        "  GROUP BY r.id) per_run"
+        " WHERE searches > 0",
+        (mode, mode),
+    ).fetchone()
 
 
 def set_queries(conn: psycopg.Connection, run_id: int, queries: list[str]) -> None:

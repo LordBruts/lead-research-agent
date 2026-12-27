@@ -82,7 +82,16 @@ SKIP_EXTENSIONS = (
 )
 
 # Exception class name -> skip reason, for failures that happen before any page arrives.
+# Scrapy 2.20 raises its own names (scrapy.exceptions: CannotResolveHostError and so on)
+# where older versions passed Twisted's through, so both sets are listed. A name missing
+# here turns a dead site into "crawl_error", or, if its robots.txt failed, into
+# "robots_disallowed" (Poland trial, 2026-12-27: 9 dead sites labelled as robots).
 NETWORK_REASONS = {
+    "CannotResolveHostError": "dns_error",
+    "DownloadTimeoutError": "timeout",
+    "DownloadConnectionRefusedError": "connection_error",
+    "DownloadFailedError": "connection_error",
+    "ResponseDataLossError": "connection_error",
     "DNSLookupError": "dns_error",
     "TimeoutError": "timeout",
     "TCPTimedOutError": "timeout",

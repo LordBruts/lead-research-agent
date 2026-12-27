@@ -134,6 +134,8 @@ def _crawl_batch(
         result.pages, result.outcomes, result.stats = data["pages"], data["outcomes"], data["stats"]
 
     # No silent drops: any site without an outcome is recorded as a crawl error.
+    # `stopped`: the crawler crashed or ran out of time, so the site itself may be fine
+    # (list and grid runs read such sites again later; see pipeline._read).
     for site in sites:
         outcome = result.outcomes.get(site["domain"])
         if not outcome or outcome.get("state") not in ("read", "skipped"):
@@ -142,6 +144,7 @@ def _crawl_batch(
                 "state": "skipped",
                 "reason": "crawl_error",
                 "detail": why[:500],
+                "stopped": crashed,
                 **({"page_errors": outcome["page_errors"]} if outcome else {}),
             }
     in_path.unlink(missing_ok=True)
